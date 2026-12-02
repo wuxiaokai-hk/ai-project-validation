@@ -113,3 +113,110 @@ def test_report_shows_output_before_code_and_has_search(tmp_path):
     block = html[html.index('id="c2"'):]
     assert block.index("OUTPUT") < block.index("CALLS MADE") < block.index("Code, line by line")
     assert 'id="q"' in html and "function search(" in html
+
+
+LOOPY = '''
+def helper(x):
+    y = x * 2
+    return y + 1
+
+def model(n):
+    total = 0
+    for i in range(n):
+        total += helper(i)
+        total -= 1
+    after_loop = total * 10
+    return after_loop
+
+model(5)
+'''
+
+
+def _debug(tmp_path, commands):
+    """Record LOOPY, then run load_call(1).debug() with these debugger commands; return the output."""
+    (tmp_path / "loopy.py").write_text(LOOPY)
+    r = subprocess.run([sys.executable, MYDBG, "record", "loopy.py"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    code = "import sys; sys.path.insert(0, %r)\nfrom mydbg import load_call\nload_call(1).debug()\n" % ROOT
+    r = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, input="\n".join(commands) + "\n",
+                       capture_output=True, text=True)
+    return r.stdout
+
+
+def test_debugger_loop_finishes_the_loop(tmp_path):
+    out = _debug(tmp_path, ["n", "n", "loop", "p total", "q"])
+    assert "finishing the for loop on line 8" in out
+    assert "after_loop = total * 10" in out and "(Pdb) 20" in out
+
+
+def test_debugger_fin_finishes_the_function(tmp_path):
+    out = _debug(tmp_path, ["n", "n", "s", "fin", "q"])
+    assert "finished helper() -> 1" in out and "-> total -= 1" in out
+
+
+def test_debugger_n_count_to_and_watch(tmp_path):
+    assert "-> total -= 1" in _debug(tmp_path, ["n 3", "q"])
+    assert "(Pdb) 20" in _debug(tmp_path, ["to 11", "p total", "q"])
+    out = _debug(tmp_path, ["n", "watch total", "c", "q"])
+    assert "watch: total changed" in out and "now 1" in out
+
+
+def test_detail_records_code_lines_only_where_asked(tmp_path):
+    (tmp_path / "loopy.py").write_text(LOOPY)
+    for args, expect in ((["--calls-only"], 0), (["--detail", "helper"], 5), (["--all"], 7)):
+        r = subprocess.run([sys.executable, MYDBG, "record", *args, "loopy.py"], cwd=tmp_path,
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        html = (tmp_path / "trace.html").read_text(encoding="utf-8")
+        assert html.count("Code, line by line") == expect, args
+
+
+NESTED = '''
+import functools
+
+def traced(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        return fn(*a, **k)
+    return wrapper
+
+@traced
+def evaluate(x, lgd):
+    return x * lgd
+
+def run(x, lgd, shock):
+    def stressed(level):                    # nested, uses outer variables
+        return evaluate(x, lgd) * (1 + shock) * level
+    class Local:
+        def double(self, v):
+            return 2 * v
+    a = (lambda: evaluate(x, lgd))()
+    return a, stressed(2.0), Local().double(a)
+
+run(100.0, 0.5, 0.1)
+'''
+
+
+def test_nested_lambda_and_decorated_functions_replay(tmp_path, monkeypatch):
+    (tmp_path / "nested.py").write_text(NESTED)
+    r = subprocess.run([sys.executable, MYDBG, "record", "--all", "nested.py"], cwd=tmp_path,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    monkeypatch.syspath_prepend(ROOT)
+    sys.modules.pop("mydbg", None)
+    from mydbg import Unsaved, list_calls, load_call
+    calls = list_calls(str(tmp_path / "trace_calls"))
+    names = set(calls["function"]) if hasattr(calls, "columns") else {r["function"] for r in calls}
+    assert {"run.<locals>.stressed", "run.<locals>.<lambda>", "run.<locals>.Local.double",
+            "evaluate"} <= names
+    ids = calls.index if hasattr(calls, "columns") else [r["id"] for r in calls]
+    for cid in ids:
+        c = load_call(int(cid), folder=str(tmp_path / "trace_calls"))
+        if c.name in ("traced",):
+            continue                                       # returns a new function object each time
+        if any(isinstance(v, Unsaved) and not v.code for v in c.inputs.values()):
+            continue                                       # e.g. an instance of a local class, no cloudpickle
+        assert c.check(), c.qualname
+    stressed = [load_call(int(i), folder=str(tmp_path / "trace_calls")) for i in ids]
+    stressed = next(c for c in stressed if c.name == "stressed")
+    assert stressed.rerun(level=1.0) == 55.00000000000001 or abs(stressed.rerun(level=1.0) - 55.0) < 1e-9

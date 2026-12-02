@@ -69,12 +69,21 @@ To start at a particular line instead of the top, put this line in the code and 
 from mydbg import set_trace; set_trace()
 ```
 
+The same commands work in step mode, after `set_trace()`, and in `c.debug()` (replaying a saved call).
+Type `cmds` at the prompt to list them.
+
 | Command | What it does |
 |---|---|
 | `n` | Run the next line (does not go into functions) |
-| `s` | Step into the function on this line (project code only) |
-| `r` | Run to the end of the current function and show its return value |
+| `n 5` | Run the next 5 lines of this function |
+| `s` | Step into the function on this line (project code only); you land on its first line |
+| `fin` | **Finish this function**: run to its end, show what it returns, and stop back in the caller |
+| `loop` | **Finish this loop**: run the rest of the `for`/`while` loop you are in and stop at the first line after it (the innermost loop, if they are nested) |
+| `to 42` | Run until line 42 of this function (or until it returns) |
 | `c` | Continue until the next breakpoint or the end |
+| `v` | Show all of this function's variables, one line each (DataFrames as shape and columns) |
+| `watch total, df.shape` | Then `c`: run until any of these values changes in this function, and show old and new value; `unwatch` to clear |
+| `r` | pdb's own "return": stop at the end of this function, before going back to the caller |
 | `l` / `ll` | Show code around the current line / the whole function |
 | `p x` / `pp x` | Print a variable / print it formatted |
 | `b file.py:42` | Set a breakpoint at line 42 of file.py |
@@ -102,13 +111,20 @@ Outputs, in the folder you run it from:
 Options go before the script name, for example
 `python mydbg.py record --max-calls 50 --out baseline.html my_model.py`.
 
+**How much to record.** Run in a terminal without `--all`, `--calls-only` or `--detail`, mydbg first asks:
+press Enter for everything, type `c` for calls only, or type function or file names (`fit_ardl,literature.py`)
+to get code lines only inside those. Give one of the three options to skip the question (for example in
+scripts); when not run in a terminal, it records everything.
+
 | Option | Default | What it controls |
 |---|---|---|
 | `--out FILE` | `trace.html` | Report name; the data folder is named after it (`baseline.html` gives `baseline_calls/`) |
 | `--root DIR` | script's folder | Which folder counts as the project's code; use the parent folder if helper modules sit above the script |
 | `--max-calls N` | 20 | Calls per function recorded and saved; later calls are counted only. 0 = all |
 | `--max-lines N` | 2000 | Code lines shown per call in the report |
-| `--calls-only` | off | Record only calls with their inputs and outputs, no code lines: the fastest mode |
+| `--all` | | Record every call and every code line (the most detail; this is what you get by pressing Enter at the question) |
+| `--calls-only` | | Record only calls with their inputs and outputs, no code lines: the fastest mode |
+| `--detail A,B` | | Calls only, plus code lines inside these functions or files and everything they call (e.g. `--detail fit_ardl,literature.py`) |
 | `--skip A,B` | none | Leave out files or functions (e.g. `src/utils/trace.py,log`); calls made inside them are still recorded |
 | `--max-mb N` | 200 | A single object larger than this is not saved |
 | `--rows N` | 5 | DataFrame rows shown in previews |
@@ -216,9 +232,10 @@ result changed.
 | Recording is slow, or the report is huge | Record a smaller sample of the data, or use `--calls-only`. Long loops in the project's code log every pass; lower `--max-lines` or `--max-calls` |
 | A function shows "… 80 more calls not recorded" | Only the first 20 calls per function are kept. Use `--max-calls 0` to keep all of them, but watch the disk space |
 | `check()` says DIFFERENT although nothing was edited | The function depends on something not saved: files it reads, command-line arguments, unseeded random numbers, today's date |
+| A value was recorded with a different Python version (e.g. 3.13) than the one loading it (e.g. 3.10) | Most values load fine; saved functions and some objects don't. mydbg says which, and uses the fallbacks above. Load with the same Python you recorded with for a full replay |
 | An input shows `<not saved: …>` | The object can't be saved, such as a database connection or an open file. Pass it yourself: `c.rerun(conn=my_conn)` |
-| An input that is a function shows `<not saved: function …<lambda>…>` (e.g. a callback `fn`) | Lambdas and nested functions can't be saved with standard pickle. `rerun()` and `check()` still work: the function returns the result(s) it returned during the recording, instead of running again. To rerun it for real, pass your own (`c.rerun(fn=...)`), or `pip install cloudpickle` and record again |
-| "nested function - cannot be re-imported" | Functions defined inside another function can be recorded but not replayed. Move it to the top level of a module to replay it |
+| An input that is a function shows `<not saved: function …<lambda>…>` (e.g. a callback `fn`) | Lambdas and nested functions can't be saved with standard pickle. `rerun()` and `check()` still work: the function is rebuilt from your source when it can be; otherwise it returns the result(s) it returned during the recording, instead of running again. To rerun it for real, pass your own (`c.rerun(fn=...)`), or `pip install cloudpickle` and record again |
+| Replaying a function defined inside another function, a lambda, or a decorated function | Works: mydbg rebuilds it from your current source file, together with the variables it uses from the enclosing function (saved at recording time, shown in INPUTS as *from enclosing function*). If the file was edited so much that the function can no longer be found, replay the enclosing function's call instead |
 | A helper module doesn't appear in the report | It sits outside the script's folder. Add `--root` with the folder that contains all the project's code |
 | `load_call(22)` can't find the call | Run it from the folder with `trace_calls`, add `folder=`, or paste the full line from the report's copy button |
 | The `trace_calls` folder was moved | Use `load_call(22, folder="new/path")`; the paths printed in the report are absolute |
