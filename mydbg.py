@@ -21,7 +21,10 @@ mydbg.py - validate a Python project you did not write line by line (for example
         --root DIR        what counts as "your code"           (default: script's folder)
         --max-calls N     calls per function recorded+saved    (default 20; 0 = all)
         --max-lines N     code lines shown per call            (default 2000)
+        --all             record every call and every code line (the default; skips the question)
         --calls-only      FAST: record only calls + inputs/outputs, no code lines
+        --detail A,B      calls only, plus code lines inside these functions/files (and what they call)
+      With none of these three, mydbg asks at the start (when run in a terminal).
         --skip A,B        leave out files/functions (e.g. src/utils/trace.py,log);
                           calls made inside them are still recorded
         --max-mb N        don't save a single object bigger than N MB (default 200)
@@ -81,22 +84,205 @@ class _Filter:
 
 
 # ---------------------------------------------------------------- step mode
+_BANNER = ("[mydbg] debugger: n next line | n 5 five lines | s step into | fin finish this function | "
+           "loop finish this loop | to 42 run to line 42 | c continue | v show variables | "
+           "watch x stop when x changes | p x print | q quit | cmds all commands")
+
+_LOOP_CACHE = {}
+
+
+def _innermost_loop(frame):
+    """The innermost for/while loop (ast node) around the frame's current line, inside its function."""
+    import ast
+    fn = frame.f_code.co_filename
+    try:
+        mtime = os.path.getmtime(fn)
+    except OSError:
+        return None
+    key = (fn, mtime)
+    if key not in _LOOP_CACHE:
+        try:
+            with open(fn, encoding="utf-8") as f:
+                tree = ast.parse(f.read(), fn)
+        except (OSError, SyntaxError):
+            return None
+        _LOOP_CACHE[key] = [n for n in ast.walk(tree) if isinstance(n, (ast.For, ast.While, ast.AsyncFor))]
+    code = frame.f_code
+    lines = [ln for _, _, ln in code.co_lines() if ln] if hasattr(code, "co_lines") else [code.co_firstlineno]
+    lo, hi = code.co_firstlineno, max(lines or [code.co_firstlineno])
+    cur = frame.f_lineno
+    inside = [n for n in _LOOP_CACHE[key] if n.lineno <= cur <= n.end_lineno and lo <= n.lineno <= hi]
+    return max(inside, key=lambda n: n.lineno) if inside else None
+
+
 class ProjectPdb(pdb.Pdb):
-    """pdb that only ever stops in files under `root`."""
+    """pdb that only ever stops in files under `root`, with extra commands:
+    fin (finish function), loop (finish loop), to N, n N, v (variables), watch x."""
 
     def __init__(self, root, **kw):
         super().__init__(**kw)
         self._mine = _Filter(root)
+        self._finish_frame = None
+        self._count, self._count_frame = 0, None
+        self._watch, self._watch_frame, self._watching = {}, None, False
 
     def stop_here(self, frame):
         if not self._mine(frame.f_code.co_filename):
             return False
         return super().stop_here(frame)
 
+    # -- events
+    def user_call(self, frame, argument_list):
+        return          # `s` lands on the function's first line, without a separate --Call-- stop
+
+    def user_line(self, frame):
+        if self._count > 0:                                   # `n 5`
+            if frame is self._count_frame:
+                self._count -= 1
+                self.set_next(frame)
+                return
+            self._count = 0                                   # left the function: stop here
+        if self._watching:                                    # `watch x` + `c`
+            if frame is not self._watch_frame or not self._watch_changed(frame):
+                self.set_step()
+                return
+            self._watching = False
+        super().user_line(frame)
+
+    def user_return(self, frame, return_value):
+        if self._finish_frame is frame:                       # `fin`
+            self._finish_frame = None
+            self.message(f"finished {frame.f_code.co_name}() -> {_short(return_value, 300)}")
+            self.set_step()                                   # stop at the next line of your code (the caller)
+            return
+        if self._watching:
+            if frame is self._watch_frame:
+                self._watching = False
+                self.message(f"{frame.f_code.co_name}() finished without the watched values changing; "
+                             f"returned {_short(return_value, 200)}")
+                self._watch, self._watch_frame = {}, None
+            else:
+                self.set_step()
+                return
+        super().user_return(frame, return_value)
+
+    # -- commands
+    def do_cmds(self, arg):
+        """cmds: list mydbg's extra commands."""
+        self.message("\n".join([
+            "  n            next line (does not go into calls)",
+            "  n 5          run the next 5 lines of this function",
+            "  s            step into the call on this line (your code only)",
+            "  fin          finish this function: show what it returns, stop back in the caller",
+            "  loop         finish the loop you are in: stop at the first line after it",
+            "  to 42        run until line 42 of this function",
+            "  c            continue to the next breakpoint (or, after `watch`, until a value changes)",
+            "  v            show this function's variables, one line each",
+            "  watch x, df.shape   stop (with `c`) when any of these changes in this function; `unwatch` to clear",
+            "  p x / pp x   print a value       l / ll   show code       w   where am I    u / d  up / down",
+            "  b 42         breakpoint at line 42                        q   quit",
+        ]))
+
+    def do_next(self, arg):
+        """n [N]: run the next line, or the next N lines of this function."""
+        if arg.strip():
+            try:
+                n = int(arg)
+            except ValueError:
+                self.error("usage: n or n 5")
+                return
+            if n > 1:
+                self._count, self._count_frame = n - 1, self.curframe
+        return super().do_next("")
+    do_n = do_next
+
+    def do_finish(self, arg):
+        """fin: finish this function, show what it returns, and stop back in the caller."""
+        self._finish_frame = self.curframe
+        self.set_return(self.curframe)
+        return 1
+    do_fin = do_finish
+
+    def do_loop(self, arg):
+        """loop: finish the innermost loop you are in, and stop at the first line after it."""
+        node = _innermost_loop(self.curframe)
+        if node is None:
+            self.error("not inside a for/while loop here (use `fin` to finish the function)")
+            return
+        kind = "while" if node.__class__.__name__ == "While" else "for"
+        self.message(f"finishing the {kind} loop on line {node.lineno} (lines {node.lineno}-{node.end_lineno})")
+        self.set_until(self.curframe, node.end_lineno + 1)
+        return 1
+    do_fl = do_loop
+
+    def do_to(self, arg):
+        """to N: run until line N of this function (or until it returns)."""
+        try:
+            n = int(arg)
+        except ValueError:
+            self.error("usage: to 42")
+            return
+        self.set_until(self.curframe, n)
+        return 1
+
+    def do_v(self, arg):
+        """v: show this function's variables, one line each (DataFrames as shape + columns)."""
+        loc = self.curframe_locals if hasattr(self, "curframe_locals") else self.curframe.f_locals
+        rows = [(k, val) for k, val in loc.items() if _interesting(k, val)]
+        if not rows:
+            self.message("(no variables)")
+        w = max((len(k) for k, _ in rows), default=0)
+        for k, val in rows:
+            self.message(f"  {k.ljust(w)} = {_short(val, 160)}")
+    do_vars = do_v
+
+    def _watch_eval(self, frame, expr):
+        try:
+            return _short(eval(expr, frame.f_globals, frame.f_locals), 200)
+        except Exception as e:
+            return f"<{type(e).__name__}>"
+
+    def _watch_changed(self, frame):
+        changed = False
+        for expr, old in list(self._watch.items()):
+            new = self._watch_eval(frame, expr)
+            if new != old:
+                self.message(f"watch: {expr} changed just before line {frame.f_lineno}\n    was {old}\n    now {new}")
+                self._watch[expr] = new
+                changed = True
+        return changed
+
+    def do_watch(self, arg):
+        """watch x[, y, df.shape]: with `c`, stop when any of these changes in this function."""
+        if not arg.strip():
+            self.message("watching: " + (", ".join(self._watch) or "(nothing)"))
+            return
+        if self._watch_frame is not self.curframe:
+            self._watch = {}
+        self._watch_frame = self.curframe
+        for expr in [x.strip() for x in arg.split(",") if x.strip()]:
+            self._watch[expr] = self._watch_eval(self.curframe, expr)
+            self.message(f"watching {expr} = {self._watch[expr]}")
+        self.message("now type c: it stops when a watched value changes")
+
+    def do_unwatch(self, arg):
+        """unwatch: stop watching."""
+        self._watch, self._watch_frame, self._watching = {}, None, False
+        self.message("not watching anything")
+
+    def do_continue(self, arg):
+        if self._watch and self._watch_frame is not None:
+            self._watching = True
+            self.set_step()
+            return 1
+        return super().do_continue(arg)
+    do_c = do_cont = do_continue
+
 
 def set_trace(root=None):
     frame = sys._getframe().f_back
     root = root or os.path.dirname(os.path.abspath(frame.f_code.co_filename))
+    print(_BANNER)
     ProjectPdb(root).set_trace(frame)
 
 
@@ -113,7 +299,7 @@ def _short(v, maxlen=120):
                 more = f" +{len(cols) - 8}" if len(cols) > 8 else ""
                 return f"DataFrame{v.shape} cols={cols[:8]}{more}"
             if hasattr(v, "dtype") and hasattr(v, "shape"):
-                return f"{type(v).__name__}{v.shape} dtype={v.dtype} head={list(getattr(v, "iloc", v)[:3])}"
+                return f"{type(v).__name__}{v.shape} dtype={v.dtype} head={list(getattr(v, 'iloc', v)[:3])}"
         if mod.startswith("numpy") and getattr(v, "shape", ()) != ():
             return f"ndarray{v.shape} dtype={v.dtype}"
         r = reprlib.Repr()
@@ -181,6 +367,56 @@ def _dumps_dict(d):
         return pickle.dumps(safe, protocol=pickle.HIGHEST_PROTOCOL)
 
 
+_QN_CACHE = {}
+
+
+def _source_qualnames(file):
+    """{(name, first line): full name} for every function and class in a source file, e.g.
+    ('stressed', 17) -> 'run.<locals>.stressed'. Used on Python 3.10, whose code objects lack it."""
+    try:
+        key = (file, os.path.getmtime(file))
+    except OSError:
+        return {}
+    if key not in _QN_CACHE:
+        out = {}
+        try:
+            with open(file, encoding="utf-8") as f:
+                top = compile(f.read(), file, "exec")
+        except (OSError, SyntaxError, ValueError):
+            top = None
+
+        def walk(c, prefix, in_function):
+            for k in c.co_consts:
+                if isinstance(k, types.CodeType) and not k.co_name.startswith("<") or \
+                        isinstance(k, types.CodeType) and k.co_name == "<lambda>":
+                    qn = prefix + ("<locals>." if in_function else "") + k.co_name
+                    out[(k.co_name, k.co_firstlineno)] = qn
+                    walk(k, qn + ".", bool(k.co_flags & 0x01))
+        if top is not None:
+            walk(top, "", False)
+        _QN_CACHE[key] = out
+    return _QN_CACHE[key]
+
+
+def _frame_qualname(frame):
+    """Full name of the running function, e.g. 'StepCache.run' or 'run.<locals>.stressed'."""
+    code = frame.f_code
+    qn = getattr(code, "co_qualname", None)                   # Python 3.11+
+    if qn:
+        return qn
+    qn = _source_qualnames(code.co_filename).get((code.co_name, code.co_firstlineno))
+    return qn or code.co_name
+
+
+def _code_ref(v):
+    """(file, first line, qualname) of a Python function / method, else None."""
+    code = getattr(v, "__code__", None) or getattr(getattr(v, "__func__", None), "__code__", None)
+    if code is None:
+        return None
+    qn = getattr(v, "__qualname__", None) or getattr(getattr(v, "__func__", None), "__qualname__", None)
+    return (os.path.abspath(code.co_filename), code.co_firstlineno, qn or code.co_name)
+
+
 def _dump_value(v):
     try:
         return pickle.dumps(v, protocol=pickle.HIGHEST_PROTOCOL)
@@ -191,10 +427,7 @@ def _dump_value(v):
         return cloudpickle.dumps(v, protocol=pickle.HIGHEST_PROTOCOL)
     except Exception:
         pass
-    code = getattr(v, "__code__", None) or getattr(getattr(v, "__func__", None), "__code__", None)
-    ref = None
-    if code is not None:
-        ref = (os.path.abspath(code.co_filename), code.co_firstlineno, getattr(code, "co_qualname", code.co_name))
+    ref = _code_ref(v)
     what = f"function {ref[2]} ({os.path.basename(ref[0])}:{ref[1]})" if ref else _short(v, 80)
     return pickle.dumps(Unsaved(f"{what} - {type(err).__name__}", code=ref), protocol=pickle.HIGHEST_PROTOCOL)
 
@@ -227,7 +460,7 @@ class _Node:
     __slots__ = ("name", "file", "lineno", "hidden", "args", "globs", "ret", "items",
                  "t0", "t1", "pending_exc", "raised", "snap", "last_line",
                  "nlines", "skipped_lines", "skipped_calls",
-                 "cid", "parent_cid", "meta", "in_bytes", "pkl")
+                 "cid", "parent_cid", "meta", "in_bytes", "pkl", "detailed")
 
     def __init__(self, name, file, lineno, hidden):
         self.name, self.file, self.lineno, self.hidden = name, file, lineno, hidden
@@ -238,6 +471,7 @@ class _Node:
         self.nlines, self.skipped_lines = 0, 0
         self.skipped_calls = Counter()
         self.cid = self.parent_cid = self.meta = self.in_bytes = self.pkl = None
+        self.detailed = False
 
 
 _IMMUTABLE = {int, float, complex, bool, str, bytes, type(None), tuple, frozenset, range}
@@ -268,6 +502,7 @@ class Recorder:
         self.next_id = 1
         self.calls_only = False
         self.skip, self._skip_cache = [], {}
+        self.detail, self._detail_cache = [], {}
         self.t_start = self.last_progress = time.perf_counter()
         self.nevents = 0
         self.index = []
@@ -331,22 +566,28 @@ class Recorder:
                  if k in g and not k.startswith("__") and _is_data(g[k])}
         node.args = [(k, _short(v, 40), _value_html(v, self.rows)) for k, v in inputs.items()]
         node.globs = [(k, _value_html(v, self.rows)) for k, v in globs.items()]
+        outer = {k: loc[k] for k in co.co_freevars if k in loc}      # closure variables (nested functions)
+        node.globs += [(k, _value_html(v, self.rows), "outer") for k, v in outer.items()]
         node.cid = self.next_id
         self.next_id += 1
         node.parent_cid = parent.cid if parent else None
         if co.co_flags & _CO_GENLIKE:
             return                                    # generator resumes are not real calls
         node.meta = {
-            "id": node.cid, "name": co.co_name, "qualname": getattr(co, "co_qualname", co.co_name),
+            "id": node.cid, "name": co.co_name, "qualname": _frame_qualname(frame),
             "module": g.get("__name__"), "file": os.path.abspath(co.co_filename),
             "line": co.co_firstlineno, "root": self.root, "script": self.script, "main_module": self.main_module,
             "argcount": co.co_argcount, "posonly": co.co_posonlyargcount,
             "kwonly": co.co_kwonlyargcount,
             "varargs": bool(co.co_flags & _CO_VARARGS), "varkw": bool(co.co_flags & _CO_VARKW),
             "names": list(names), "parent": node.parent_cid,
+            "python": sys.version.split()[0],
+            # where each function input is defined, so replay can stand in for it if it can't be loaded
+            "refs": {k: r for k, r in ((k, _code_ref(v)) for k, v in inputs.items()) if r},
         }
         node.in_bytes = ({k: self._store(v) for k, v in inputs.items()},
-                         {k: self._store(v) for k, v in globs.items()})
+                         {k: self._store(v) for k, v in globs.items()},
+                         {k: self._store(v) for k, v in outer.items()})
 
     def _store(self, v):
         """Save one value under objects/<content hash>.pkl (identical objects are stored once)."""
@@ -367,14 +608,15 @@ class Recorder:
             return
         status = "raised" if node.raised else "ok"
         out_h = None if node.raised else self._store(ret)
-        inp_h, glob_h = node.in_bytes
+        inp_h, glob_h, clo_h = node.in_bytes
         node.in_bytes = None
         meta = dict(node.meta, status=status, raised=node.raised,
                     ms=round((node.t1 - node.t0) * 1000, 3))
         safe = "".join(ch if ch.isalnum() or ch == "_" else "" for ch in node.name) or "fn"
         fname = f"{node.cid:05d}_{safe}.pkl"
         with open(os.path.join(self.data_dir, fname), "wb") as f:
-            pickle.dump({"meta": meta, "format": 2, "inputs": inp_h, "globals": glob_h, "output": out_h},
+            pickle.dump({"meta": meta, "format": 2, "inputs": inp_h, "globals": glob_h, "closure": clo_h,
+                         "output": out_h},
                         f, protocol=pickle.HIGHEST_PROTOCOL)
         node.pkl = os.path.join(self.data_dir, fname)
         self.index.append({"id": node.cid, "function": meta["qualname"],
@@ -406,24 +648,36 @@ class Recorder:
                 if parent:
                     parent.skipped_calls[name] += 1
         node = _Node(name, code.co_filename, code.co_firstlineno, hidden)
+        # code lines: everywhere (default), nowhere (--calls-only), or only inside --detail matches
+        if self.detail:
+            caller = self.stack[-1] if self.stack else None
+            node.detailed = bool((caller and caller.detailed) or self._match(code, self.detail, self._detail_cache))
+        else:
+            node.detailed = not self.calls_only
+        lines_on = node.detailed and not hidden
         if not hidden:
             if name != "<module>":
                 self._capture_call(node, frame, parent)
-            node.snap = {} if self.calls_only else self._snap(frame)
+            node.snap = self._snap(frame) if lines_on else {}
             (parent.items if parent else self.roots).append(("call", node))
         self.stack.append(node)
-        if hidden or self.calls_only:
+        if not lines_on:
             frame.f_trace_lines = False        # no per-line events: much faster
         self._progress(frame)
         node.t0 = time.perf_counter()          # don't count our own pickling time
         return self.local_trace
 
     def _skipped(self, code):
-        r = self._skip_cache.get(code)
+        return self._match(code, self.skip, self._skip_cache)
+
+    def _match(self, code, patterns, cache):
+        """A pattern matches part of the file path (src/models/ardl.py, ardl.py) or a function name."""
+        r = cache.get(code)
         if r is None:
             rel = os.path.relpath(code.co_filename, self.root).replace(os.sep, "/")
             qn = getattr(code, "co_qualname", code.co_name)
-            r = self._skip_cache[code] = any(p in rel or p == qn or p == code.co_name for p in self.skip)
+            r = cache[code] = any(p in rel or p == qn or p == code.co_name or qn.endswith("." + p)
+                                  for p in patterns)
         return r
 
     def local_trace(self, frame, event, arg):
@@ -454,7 +708,7 @@ class Recorder:
             node.items.append(("exc", f"{arg[0].__name__}: {_short(arg[1], 200)}"))
         elif event == "return":
             node.t1 = time.perf_counter()
-            if not self.calls_only:
+            if node.detailed:
                 self._diff(node, frame)
             pe = node.pending_exc
             if pe is not None and arg is not None:
@@ -509,8 +763,9 @@ class Recorder:
             out.append('<table class="io"><tr><th colspan=2>INPUTS</th></tr>')
             for k, _, h in n.args:
                 out.append(f"<tr><td class=k>{e(k)}</td><td>{h}</td></tr>")
-            for k, h in n.globs:
-                out.append(f'<tr><td class=k>{e(k)} <span class="gl">global</span></td><td>{h}</td></tr>')
+            for k, h, *tag in n.globs:
+                label = "from enclosing function" if tag else "global"
+                out.append(f'<tr><td class=k>{e(k)} <span class="gl">{label}</span></td><td>{h}</td></tr>')
             out.append("</table>")
         if n.name != "<module>":
             out.append('<table class="io out"><tr><th colspan=2>OUTPUT</th></tr>')
@@ -713,6 +968,55 @@ class _Unpickler(pickle.Unpickler):
         return super().find_class(module, name)
 
 
+_WARNED = set()
+
+
+def _rebuild_ref(ref, default_globals):
+    """Rebuild a function from its source, given (file, first line, qualname); None if it needs
+    variables of an enclosing function (then it can't be rebuilt on its own)."""
+    if not ref:
+        return None
+    file, line, qn = ref
+    try:
+        code = _find_code(file, line, qn.split(".")[-1], qn)
+    except RuntimeError:
+        return None
+    if code.co_freevars:
+        return None
+    g = default_globals
+    for mod in list(sys.modules.values()):
+        f = getattr(mod, "__file__", None)
+        if f and os.path.abspath(f) == os.path.abspath(file):
+            g = vars(mod)
+            break
+    fn = types.FunctionType(code, g, code.co_name)
+    fn.__qualname__ = qn
+    return fn
+
+
+def _find_code(file, line, name, qualname=None):
+    """Find a function's code object anywhere in a source file (also nested ones), by name and line."""
+    if not os.path.exists(file):
+        raise RuntimeError(f"{file} no longer exists, so {qualname or name} can't be rebuilt.")
+    with open(file, encoding="utf-8") as f:
+        top = compile(f.read(), file, "exec")
+    found, todo = [], [top]
+    while todo:
+        c = todo.pop()
+        for k in c.co_consts:
+            if isinstance(k, types.CodeType):
+                todo.append(k)
+                if k.co_name == name:
+                    found.append(k)
+    for pick in ([c for c in found if c.co_firstlineno == line],
+                 [c for c in found if getattr(c, "co_qualname", None) == qualname],
+                 found):
+        if len(pick) == 1:
+            return pick[0]
+    raise RuntimeError(f"can't find {qualname or name} (line {line}) in {os.path.basename(file)}: "
+                       f"{len(found)} functions with that name. Was the file edited since recording?")
+
+
 class Call:
     """One saved call of one of your functions. See module docstring."""
 
@@ -730,6 +1034,12 @@ class Call:
         self.id, self.name, self.qualname = m["id"], m["name"], m["qualname"]
         self.file, self.line, self.raised, self.ms = m["file"], m["line"], m["raised"], m["ms"]
         self._cache = {}
+        rec = m.get("python")
+        if rec and rec.rsplit(".", 1)[0] != sys.version.split()[0].rsplit(".", 1)[0] and rec not in _WARNED:
+            _WARNED.add(rec)
+            print(f"[mydbg] note: these calls were recorded with Python {rec}; this is Python "
+                  f"{sys.version.split()[0]}. Most values load fine, but saved functions and some objects "
+                  f"only load in the same Python version.", file=sys.stderr)
 
     def _cached(self, key):
         if key not in self._cache:
@@ -747,27 +1057,84 @@ class Call:
         with open(os.path.join(os.path.dirname(self.path), "objects", h + ".pkl"), "rb") as f:
             return _Unpickler(f, self.meta).load()
 
+    def _version_hint(self):
+        rec = self.meta.get("python")
+        now = sys.version.split()[0]
+        if rec and rec.rsplit(".", 1)[0] != now.rsplit(".", 1)[0]:
+            return (f" It was recorded with Python {rec}, but this is Python {now}: "
+                    f"load it with Python {rec.rsplit('.', 1)[0]} (the same environment you recorded with).")
+        return ""
+
+    def _load_one(self, name, h):
+        try:
+            return self._obj(h)
+        except Exception as e:
+            # e.g. a function saved by cloudpickle under another Python version
+            # ("code expected at most 16 arguments, got 18"), or a class that no longer exists
+            return Unsaved(f"could not be loaded here - {type(e).__name__}: {e}.{self._version_hint()}",
+                           code=(self.meta.get("refs") or {}).get(name))
+
     def _load(self, key):
         """Fresh copies every time: {name: value} (for "output": {"output": value})."""
+        if key not in self._raw:
+            return {}                                          # e.g. "closure" in files from older versions
         raw = self._raw[key]
         if self._raw.get("format") != 2:                       # files from older versions
             return _Unpickler(self._io.BytesIO(raw), self.meta).load()
         if key == "output":
-            return {"output": self._obj(raw)}
-        return {k: self._obj(h) for k, h in raw.items()}
+            try:
+                return {"output": self._obj(raw)}
+            except Exception as e:
+                raise RuntimeError(f"The output of call #{self.id} could not be loaded: "
+                                   f"{type(e).__name__}: {e}.{self._version_hint()}") from e
+        return {k: self._load_one(k, h) for k, h in raw.items()}
 
     @property
     def func(self):
+        """The function, from your current code. Imported by name when possible; a nested function,
+        lambda or decorated function is rebuilt from its source file instead."""
         m = self.meta
-        if "<locals>" in m["qualname"]:
-            raise RuntimeError(f"{m['qualname']} is a nested function - it cannot be re-imported.")
+        mod = self._module()
+        if "<locals>" not in m["qualname"]:
+            try:
+                obj = mod
+                for part in m["qualname"].split("."):
+                    obj = getattr(obj, part)
+                obj = getattr(obj, "__func__", obj)                      # classmethod -> function
+                while getattr(getattr(obj, "__code__", None), "co_name", m["name"]) != m["name"] \
+                        and hasattr(obj, "__wrapped__"):
+                    obj = obj.__wrapped__                                  # decorated with functools.wraps
+                if getattr(getattr(obj, "__code__", None), "co_name", None) == m["name"]:
+                    return obj
+            except AttributeError:
+                pass
+        return self._rebuild(mod)
+
+    def _module(self):
+        m = self.meta
         if m["module"] in ("__main__", None) or (m.get("script") and os.path.abspath(m["file"]) == m["script"]):
-            obj = _main_source(m)
-        else:
-            obj = importlib.import_module(m["module"])
-        for part in m["qualname"].split("."):
-            obj = getattr(obj, part)
-        return obj
+            return _main_source(m)
+        return importlib.import_module(m["module"])
+
+    def _rebuild(self, mod):
+        """Make the function again from its code in the source file, with the enclosing function's
+        variables it uses (saved at recording time)."""
+        m = self.meta
+        code = _find_code(m["file"], m["line"], m["name"], m["qualname"])
+        outer = self._load("closure")
+        for v, val in list(outer.items()):                      # e.g. the function a decorator wraps
+            if isinstance(val, Unsaved):
+                outer[v] = _rebuild_ref(getattr(val, "code", None), vars(mod)) or val
+        missing = [v for v in code.co_freevars if v not in outer]
+        bad = [v for v in code.co_freevars if isinstance(outer.get(v), Unsaved)]
+        if missing or bad:
+            raise RuntimeError(f"{m['qualname']} uses variables of its enclosing function that were "
+                               f"{'not saved' if bad else 'not recorded'}: {missing + bad}. "
+                               f"Replay the enclosing function's call instead.")
+        closure = tuple(types.CellType(outer[v]) for v in code.co_freevars) or None
+        fn = types.FunctionType(code, vars(mod), m["name"], None, closure)
+        fn.__qualname__ = m["qualname"]
+        return fn
 
     def _args(self, changes):
         m = self.meta
@@ -813,10 +1180,18 @@ class Call:
 
     def _stand_in(self, name, u):
         code = getattr(u, "code", None)
-        hint = (f"Pass it yourself, e.g. c.rerun({name}=...)"
-                + ("; or `pip install cloudpickle` and record again, so it can be saved" if code else ""))
+        not_loaded = u.text.startswith("could not be loaded here")
+        why = "can't be loaded in this Python version" if not_loaded else "was not saved"
+        hint = f"Pass it yourself, e.g. c.rerun({name}=...)"
+        if not_loaded and self.meta.get("python"):
+            hint += f", or load the call with Python {self.meta['python'].rsplit('.', 1)[0]}"
+        elif code:
+            hint += "; or `pip install cloudpickle` and record again, so it can be saved"
         if not code:
             raise RuntimeError(f"input '{name}' could not be saved ({u.text}). {hint}")
+        real = _rebuild_ref(code, vars(self._module()))
+        if real is not None:                                     # rebuilt from your source: it really runs
+            return real
         recorded = []
         for cid, path in self._descendant_calls():
             with open(path, "rb") as f:
@@ -826,8 +1201,8 @@ class Call:
         if not recorded:
             raise RuntimeError(f"input '{name}' could not be saved ({u.text}) and was not called during "
                                f"the recording, so there is nothing to replay. {hint}")
-        print(f"[mydbg] input '{name}' ({u.text}) could not be saved; it will return its "
-              f"{len(recorded)} recorded result(s) instead of running. {hint}.", file=sys.stderr)
+        print(f"[mydbg] input '{name}' ({code[2]}) {why}; it returns its {len(recorded)} recorded "
+              f"result(s) instead of running. {hint}.", file=sys.stderr)
         queue = list(recorded)
 
         def stand_in(*a, **k):
@@ -868,6 +1243,7 @@ class Call:
         fn = self.func
         args, kwargs = self._args(changes)
         dbg = ProjectPdb(self.meta["root"])
+        print(_BANNER)
         return self._with_globals(fn, lambda: dbg.runcall(fn, *args, **kwargs), _globals)
 
     def check(self, _globals=None, **changes):
@@ -979,10 +1355,13 @@ def _main():
     mode = a.pop(0)
     opts = {"--out": "trace.html", "--root": None, "--max-calls": "20", "--skip": "",
             "--max-lines": "2000", "--rows": "5", "--max-mb": "200"}
-    calls_only = False
-    while a and (a[0] in opts or a[0] == "--calls-only"):
+    calls_only = full = False
+    opts["--detail"] = ""
+    while a and (a[0] in opts or a[0] in ("--calls-only", "--all")):
         if a[0] == "--calls-only":
             calls_only = True; a = a[1:]
+        elif a[0] == "--all":
+            full = True; a = a[1:]
         else:
             opts[a[0]] = a[1]; a = a[2:]
 
@@ -1039,6 +1418,7 @@ def _main():
 
     if mode == "step":
         dbg = ProjectPdb(root)
+        print(_BANNER)
         if kind == "script":
             dbg.run(code, glb)
         else:
@@ -1057,9 +1437,29 @@ def _main():
                 os.remove(os.path.join(obj_dir, fn))
     rec = Recorder(root, script, data_dir, int(opts["--max-calls"]), int(opts["--max-lines"]),
                    int(opts["--rows"]), float(opts["--max-mb"]), title=title, main_module=main_module)
+    detail = opts["--detail"]
+    if (not (calls_only or full or detail) and sys.stdin.isatty() and sys.stderr.isatty()
+            and not os.environ.get("MYDBG_NO_ASK")):
+        print("[mydbg] How much do you want to record?\n"
+              "          Enter      = everything: every call + every code line (slowest, most detail)\n"
+              "          c          = calls only: inputs and outputs of every call (fast)\n"
+              "          names      = calls only, plus code lines inside these functions/files,\n"
+              "                       e.g.  fit_ardl,literature.py\n"
+              "        (skip this question next time with --all, --calls-only or --detail ...)", file=sys.stderr)
+        try:
+            ans = input("        > ").strip()
+        except EOFError:
+            ans = ""
+        if ans.lower() in ("c", "calls", "calls only"):
+            calls_only = True
+        elif ans:
+            detail = ans
     rec.calls_only = calls_only
+    rec.detail = [p.strip().replace("\\", "/") for p in detail.split(",") if p.strip()]
     rec.skip = [p.strip().replace("\\", "/") for p in opts["--skip"].split(",") if p.strip()]
-    print(f"[mydbg] recording{' (calls only)' if calls_only else ''}... progress every 5 s; "
+    mode_txt = (f" (code lines only in: {', '.join(rec.detail)})" if rec.detail
+                else " (calls only)" if calls_only else " (everything)")
+    print(f"[mydbg] recording{mode_txt}... progress every 5 s; "
           f"the report is written at the end", file=sys.stderr)
     t0, crash = time.perf_counter(), None
     rec.t_start = rec.last_progress = t0
