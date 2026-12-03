@@ -387,3 +387,14 @@ def test_app_files_are_found_whatever_their_name(tmp_path, monkeypatch):
     (d / "model.py").write_text("def expected_loss(x):\n    return x\n")              # helper: not an app
     (d / "routes.py").write_text("from flask import Flask\napp = Flask(__name__)\n")  # never started
     assert [os.path.basename(p) for p in _find_app_files(str(d))] == ["model_server.py"]
+
+
+def test_app_names_are_unique_for_nested_folders(monkeypatch):
+    monkeypatch.syspath_prepend(ROOT)
+    sys.modules.pop("mydbg", None)
+    from mydbg import _app_name
+    root = os.path.join(os.sep, "p", "src")
+    taken = []
+    for f in ("services/data/data_api.py", "tools/admin/data/admin.py", "web/frontend/run_front.py", "main.py"):
+        taken.append(_app_name(os.path.join(root, *f.split("/")), root, taken))
+    assert taken == ["data", "tools-admin-data", "frontend", "main"]
