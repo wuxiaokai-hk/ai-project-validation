@@ -79,6 +79,11 @@ import threading
 from collections import Counter
 
 _THIS = os.path.abspath(__file__)
+# Windows + Anaconda (numpy/scipy built with Intel MKL): the Intel Fortran runtime installs its own Ctrl+C /
+# Ctrl+Break handler that aborts the process at once ("forrtl: error (200): program aborting due to
+# control-C event"), before mydbg can write the report. This switch tells it not to; it must be set before
+# numpy/scipy are imported, so it is set here, when mydbg starts.
+os.environ.setdefault("FOR_DISABLE_CONSOLE_CTRL_HANDLER", "1")
 _EXCLUDE = ("site-packages", "dist-packages", f"{os.sep}.venv{os.sep}",
             f"{os.sep}venv{os.sep}", f"{os.sep}env{os.sep}")
 _CO_VARARGS, _CO_VARKW = 0x04, 0x08
@@ -2089,7 +2094,8 @@ def _run_apps_once(apps, pass_opts, root, out_dir, session):
     import subprocess
     os.makedirs(out_dir, exist_ok=True)
     procs, ready, hints = [], set(), {}
-    env = dict(os.environ, PYTHONUNBUFFERED="1", MYDBG_NO_ASK="1", MYDBG_WEB="1")
+    env = dict(os.environ, PYTHONUNBUFFERED="1", MYDBG_NO_ASK="1", MYDBG_WEB="1",
+               FOR_DISABLE_CONSOLE_CTRL_HANDLER="1")       # see the note at the top of this file
     import tempfile
     stop_dir = tempfile.mkdtemp(prefix="mydbg_stop_")
     win = os.name == "nt"
