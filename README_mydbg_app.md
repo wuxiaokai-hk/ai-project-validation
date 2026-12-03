@@ -101,6 +101,7 @@ python ~/tools/mydbg_app.py --apps-file my_apps.txt --calls-only   # skip the qu
 python ~/tools/mydbg_app.py src --detail forecast                # skip the question: detail inside forecast
 python ~/tools/mydbg_app.py src --out-dir ~/traces/run1          # where the reports go
 python ~/tools/mydbg_app.py src --root .                         # your code also lives outside src/
+python ~/tools/mydbg_app.py src --cwd .                          # run the apps in the project folder (see below)
 ```
 
 ---
@@ -270,4 +271,6 @@ HTTP to be running (e.g. the data app).
 | An app is missing from the `apps:` line | Its file wasn't recognised, or its folder has several app files: name it with `--app-file NAME`, or list the app files directly |
 | Some of my functions don't show up | They live outside the folder with the apps (e.g. a shared `utils/` folder): add `--root` with the folder that contains all your code, e.g. `--root ~/Downloads/my_project` |
 | `ModuleNotFoundError` | Wrong environment: activate the one you use in Spyder |
+| The website shows `Expecting value: line 1 column 1 (char 0)` (or another app error) | One app asked another for data and got an error page instead. Look in Terminal for a `Traceback` labelled with the other app's name: its last line says what went wrong |
+| `FileNotFoundError` for a relative path like `data/input.csv` | Each app runs in its own folder (Spyder's default). If your code opens files relative to the project folder, add `--cwd .` (run from the project folder) or `--cwd /path/to/folder`. mydbg_app prints this hint when it happens |
 | Replaying a click fails with `ConnectionError` | Start the apps that click calls (e.g. the data app), or replay the model calls inside it instead |

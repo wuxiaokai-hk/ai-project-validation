@@ -398,3 +398,29 @@ def test_app_names_are_unique_for_nested_folders(monkeypatch):
     for f in ("services/data/data_api.py", "tools/admin/data/admin.py", "web/frontend/run_front.py", "main.py"):
         taken.append(_app_name(os.path.join(root, *f.split("/")), root, taken))
     assert taken == ["data", "tools-admin-data", "frontend", "main"]
+
+
+def test_a_problem_inside_mydbg_never_breaks_the_recorded_program(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(ROOT)
+    sys.modules.pop("mydbg", None)
+    import mydbg
+    (tmp_path / "work.py").write_text("def inner(x):\n    return x + 1\n\ndef outer(x):\n    return inner(x) * 2\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    sys.modules.pop("work", None)
+    import work
+    rec = mydbg.Recorder(str(tmp_path), str(tmp_path / "work.py"), str(tmp_path / "calls"))
+    orig = rec._capture_call
+
+    def broken(node, frame, parent):                     # simulate a bug while recording `inner`
+        if frame.f_code.co_name == "inner":
+            raise RuntimeError("simulated recording problem")
+        return orig(node, frame, parent)
+    rec._capture_call = broken
+    sys.settrace(rec.global_trace)
+    try:
+        results = [work.outer(i) for i in range(3)]
+    finally:
+        sys.settrace(None)
+    assert results == [2, 4, 6]                           # the program is unaffected
+    assert not rec.stack                                  # bookkeeping stayed consistent
+    assert [n.name for _, n in rec.roots] == ["outer", "outer", "outer"]   # the rest was recorded
