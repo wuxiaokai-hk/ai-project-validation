@@ -4,21 +4,19 @@
 code that runs, with its inputs and outputs, one report per app. Afterwards you can replay any of those
 calls in Python, with the same inputs, without the website or the browser.
 
-It is made for projects like this one, where each app is normally started in its own console and the
-website is used in the browser:
+It is made for projects where several apps (2, 3, 5, any number) are each started in their own
+Spyder console and the website is used in the browser. The apps can sit anywhere in the project, at
+any depth, with any file names, for example:
 
 ```
 my_project/
-└── code/                    ← "the folder with the apps" (yours may have another name)
-    ├── a_front/run_front.py   ← the website you open in the browser
-    ├── b_model/server.py      ← apps the website calls
-    ├── c_data/app.py
-    └── d_tools/main.py
+├── src/
+│   ├── web/frontend/run_front.py        ← the website you open in the browser
+│   ├── services/model/model_server.py   ← apps the website calls
+│   ├── services/data/data_api.py
+│   └── tools/report/server.py
+└── ...
 ```
-
-The folder and file names don't matter: in each folder, mydbg_app finds the `.py` file that creates a
-Flask app and starts it (`app.run(...)`), and prints which files it picked. In the commands below, replace
-`code` with the name of your folder.
 
 It works with Flask apps (`app = Flask(__name__)` ... `app.run(...)`). It can also turn your clicks into a
 script that repeats them (uploads, options, Run, downloads) without the browser.
@@ -36,14 +34,42 @@ script that repeats them (uploads, options, Run, downloads) without the browser.
 
 ## Way 1: one command in Terminal (recommended)
 
-**1. Start all apps, each recorded.** In Terminal, from the project folder (the one that contains `code`):
+**1. Start all apps, each recorded.** In Terminal, go to your project folder, then tell mydbg_app which
+apps to start. Pick one of these three ways:
+
+**a) Name the files you run in Spyder** (one per app, as many as you have):
 
 ```
 cd ~/Downloads/my_project
-python ~/tools/mydbg_app.py code
+python ~/tools/mydbg_app.py src/web/frontend/run_front.py src/services/model/model_server.py src/services/data/data_api.py
 ```
 
-It first asks how much to record:
+**b) Keep that list in a file**, so you don't type it every time. Create `my_apps.txt` in the project
+folder, one file per line (paths relative to the list file; `#` starts a comment):
+
+```
+# the files I run in Spyder
+src/web/frontend/run_front.py
+src/services/model/model_server.py
+src/services/data/data_api.py
+```
+
+```
+python ~/tools/mydbg_app.py --apps-file my_apps.txt
+```
+
+**c) Let it find the apps**: give the folder that contains them. It searches every subfolder, at any
+depth, for `.py` files that create a Flask app and start it (`app.run(...)`), and skips helpers:
+
+```
+python ~/tools/mydbg_app.py src
+```
+
+Whichever way you use, it first prints which apps it will start, for example
+`[mydbg] apps: frontend (web/frontend/run_front.py), model (services/model/model_server.py), ...`.
+Each app is named after its folder; that name is used for its report.
+
+It then asks how much to record:
 
 | Answer | Records | Speed |
 |---|---|---|
@@ -60,22 +86,21 @@ Every click is recorded by the app that handles it.
 
 ```
 my_project/mydbg_traces/
-├── a_front.html   a_front_calls/
-├── b_model.html   b_model_calls/
-└── ...
+├── frontend.html   frontend_calls/
+├── model.html      model_calls/
+└── ...             (one pair per app)
 ```
 
 Open the `.html` files in your browser.
 
-Useful options:
+Useful options (they work with any of the three ways):
 
 ```
-python ~/tools/mydbg_app.py code --only a_front,b_model     # only some apps
-python ~/tools/mydbg_app.py code --calls-only              # skip the question: calls only
-python ~/tools/mydbg_app.py code --detail forecast         # skip the question: detail inside forecast
-python ~/tools/mydbg_app.py code --out-dir ~/traces/run1   # where the reports go
-python ~/tools/mydbg_app.py code/a_front/run_front.py code/b_model/server.py   # or name the app files
-python ~/tools/mydbg_app.py code --root .                  # your code also lives outside code/
+python ~/tools/mydbg_app.py src --only frontend,model           # only some of the apps found
+python ~/tools/mydbg_app.py --apps-file my_apps.txt --calls-only   # skip the question: calls only
+python ~/tools/mydbg_app.py src --detail forecast                # skip the question: detail inside forecast
+python ~/tools/mydbg_app.py src --out-dir ~/traces/run1          # where the reports go
+python ~/tools/mydbg_app.py src --root .                         # your code also lives outside src/
 ```
 
 ---
@@ -87,12 +112,12 @@ for the app (instead of running `app.py` directly):
 
 ```python
 runfile('/Users/you/tools/mydbg.py',
-        args='record --calls-only --root /Users/you/Downloads/my_project/code '
-             '--out /Users/you/Downloads/my_project/mydbg_traces/b_model.html app.py',
-        wdir='/Users/you/Downloads/my_project/code/b_model')
+        args='record --calls-only --root /Users/you/Downloads/my_project/src '
+             '--out /Users/you/Downloads/my_project/mydbg_traces/model.html model_server.py',
+        wdir='/Users/you/Downloads/my_project/src/services/model')
 ```
 
-Do the same in the other consoles, changing the folder (`b_model`) and the report name. Use the website,
+Do the same in the console of each app you want to record, changing the folder, the file name and the report name. Use the website,
 then **interrupt each console** (the red stop square, or Ctrl+C in the console): each one writes its
 report and the console stays usable.
 
@@ -114,7 +139,7 @@ the options you submitted, Run, downloads, and requests the page's JavaScript se
 app. Requests your apps send to each other are left out: they happen by themselves when the session
 runs. (Mouse movements and typing before you submit are not steps; what you typed or chose is sent with
 the request and is in the session.) Without `--name` it asks for a name. Sessions are kept in
-`mydbg_sessions/`, next to `code`:
+`mydbg_sessions/`, in your project folder:
 
 ```
 my_project/mydbg_sessions/
@@ -142,8 +167,8 @@ def main():
     send('GET', '/download')
 ```
 
-When the browser talked to more than one app, each step says which (`app='b_model'`), and the top of
-`session.py` lists where each app runs (`BASES = {'a_front': 'http://127.0.0.1:5301', ...}`).
+When the browser talked to more than one app, each step says which (`app='model'`), and the top of
+`session.py` lists where each app runs (`BASES = {'frontend': 'http://127.0.0.1:5301', ...}`).
 
 Change an option (`'scenario': 'upside'`), point `files=` at another file, delete or repeat steps.
 To keep several variants, copy a session folder under a new name (e.g. `upside_mortgages`) and edit
@@ -154,14 +179,15 @@ traces; no browser):
 
 ```
 python ~/tools/mydbg_app.py sessions                                  # list saved sessions
-python ~/tools/mydbg_app.py code --session downside_mortgages         # run one
-python ~/tools/mydbg_app.py code --session                            # show the list, pick by number
-python ~/tools/mydbg_app.py code --session baseline_all,downside_mortgages   # several, one after another
-python ~/tools/mydbg_app.py code --session all                        # every saved session
+python ~/tools/mydbg_app.py src --session downside_mortgages         # run one
+python ~/tools/mydbg_app.py src --session                            # show the list, pick by number
+python ~/tools/mydbg_app.py src --session baseline_all,downside_mortgages   # several, one after another
+python ~/tools/mydbg_app.py src --session all                        # every saved session
+python ~/tools/mydbg_app.py --apps-file my_apps.txt --session downside_mortgages   # with your list of apps
 ```
 
 Each session's traces go to their own folder, so runs don't overwrite each other:
-`mydbg_traces/runs/downside_mortgages/a_front.html`, `b_model.html`, … Each session's responses (pages,
+`mydbg_traces/runs/downside_mortgages/frontend.html`, `model.html`, … (one per app) Each session's responses (pages,
 JSON, downloaded files) are saved in `mydbg_sessions/<name>/responses/`.
 
 With the apps already running (e.g. started in Spyder), you can also run a session directly:
@@ -169,7 +195,7 @@ With the apps already running (e.g. started in Spyder), you can also run a sessi
 
 Notes:
 
-- To build a session from one app only, give its folder: `make-script mydbg_traces/a_front_calls`. To
+- To build a session from one app only, give its folder: `make-script mydbg_traces/frontend_calls`. To
   keep the requests the apps send each other as steps too, add `--keep-app-calls`.
 - Saving under a name that already exists asks before replacing it (or add `--force`).
 - Page resources (`/static/...`, favicon) are left out. If a step fails, the session stops and tells you
@@ -203,7 +229,7 @@ In Python, Jupyter or Spyder:
 import sys; sys.path.insert(0, "/Users/you/tools")
 from mydbg import load_call, list_calls
 
-F = "/Users/you/Downloads/my_project/mydbg_traces/b_model_calls"
+F = "/Users/you/Downloads/my_project/mydbg_traces/model_calls"
 list_calls(F)                                     # every recorded call, with its number
 
 c = load_call(8, folder=F)                        # e.g. a model function
@@ -240,8 +266,8 @@ HTTP to be running (e.g. the data app).
 | Problem | Fix |
 |---|---|
 | `Address already in use` | The app is still running elsewhere (Spyder): stop it, start again |
-| `can't find the folder 'code'` | Use the name of *your* folder with the apps, and run the command from the folder that contains it (or give its full path) |
+| `can't find the folder '…'` or `can't find: …` | Run the command from your project folder, so the paths you give are right (or give full paths). The message shows where it looked |
 | An app is missing from the `apps:` line | Its file wasn't recognised, or its folder has several app files: name it with `--app-file NAME`, or list the app files directly |
-| Some of my functions don't show up | They live outside `code/` (e.g. a shared `utils/` folder): add `--root` with the folder that contains all your code, e.g. `--root ~/Downloads/my_project` |
+| Some of my functions don't show up | They live outside the folder with the apps (e.g. a shared `utils/` folder): add `--root` with the folder that contains all your code, e.g. `--root ~/Downloads/my_project` |
 | `ModuleNotFoundError` | Wrong environment: activate the one you use in Spyder |
 | Replaying a click fails with `ConnectionError` | Start the apps that click calls (e.g. the data app), or replay the model calls inside it instead |

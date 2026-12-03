@@ -34,7 +34,8 @@ mydbg.py - validate a Python project you did not write line by line (for example
       python mydbg.py record-apps code            (Ctrl+C when done -> mydbg_traces/<app>.html)
       options: --only a,b   --app-file NAME(S)   --out-dir DIR   --root DIR (default: the code folder)
                (the app file in each folder is found automatically: the .py file that creates a Flask
-               app and starts it; or list the files: python mydbg.py record-apps f1/x.py f2/y.py ...)
+               app and starts it, in any subfolder; or list the files you run in Spyder:
+               python mydbg.py record-apps f1/x.py f2/sub/y.py ...   or   --apps-file my_apps.txt)
                --session NAME (run saved session(s) instead of clicking: NAME, a,b, all, or no
                name to choose from the list); reports go to mydbg_traces/runs/NAME/
                and the recording options above
@@ -1874,6 +1875,23 @@ def _resolve_sessions(spec, home):
     return out
 
 
+_SKIP_DIRS = {"venv", "env", ".venv", "site-packages", "node_modules", "mydbg_traces", "mydbg_sessions",
+              "build", "dist", "tests", "test", "static", "templates"}
+
+
+def _app_name(f, code_dir, taken):
+    """Short, unique name for an app file: its folder's name (nested: path with '-'), else the file name."""
+    folder = os.path.dirname(f)
+    name = os.path.basename(folder) if folder != code_dir else os.path.splitext(os.path.basename(f))[0]
+    if name in taken:
+        rel = os.path.relpath(folder, code_dir).replace(os.sep, "-")
+        name = rel if rel not in (".", name) else os.path.splitext(os.path.basename(f))[0]
+    base, k = name, 2
+    while name in taken:
+        name, k = f"{base}_{k}", k + 1
+    return name
+
+
 def _find_app_files(folder):
     """The .py file(s) in `folder` (not its subfolders) that create a Flask app and start it."""
     import re
@@ -1914,6 +1932,17 @@ def _record_apps(a):
             app_file = a[i + 1]; i += 2
         elif x == "--only":
             only = [p.strip() for p in a[i + 1].split(",") if p.strip()]; i += 2
+        elif x == "--apps-file":                            # a text file: one app file per line
+            lst = os.path.abspath(a[i + 1])
+            if not os.path.isfile(lst):
+                sys.exit(f"[mydbg] can't find the list of apps: {lst}")
+            with open(lst, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.split("#", 1)[0].strip().strip('"')
+                    if line:
+                        p = os.path.expanduser(line)
+                        app_files.append(os.path.abspath(p if os.path.isabs(p) else os.path.join(os.path.dirname(lst), p)))
+            i += 2
         elif x == "--out-dir":
             out_dir = a[i + 1]; i += 2
         elif x == "--root":
@@ -1958,15 +1987,16 @@ def _record_apps(a):
     apps, unsure = [], []
     if app_files:                                           # the app files you listed
         for f in app_files:
-            name = os.path.basename(os.path.dirname(f))
-            if any(n == name for n, _ in apps) or os.path.dirname(f) == code_dir:
-                name = os.path.splitext(os.path.basename(f))[0]
-            apps.append((name, f))
-    else:                                                   # find the app file in each folder
+            apps.append((_app_name(f, code_dir, [n for n, _ in apps]), f))
+    else:                                                   # find the app file in each folder, any depth
         names = [n.strip() for n in app_file.split(",")] if app_file else None
-        for d in [code_dir] + sorted(os.path.join(code_dir, n) for n in os.listdir(code_dir)):
-            if not os.path.isdir(d) or os.path.basename(d).startswith((".", "__")) or \
-                    (only and os.path.basename(d) not in only):
+        folders = []
+        for d, subdirs, _ in os.walk(code_dir):
+            subdirs[:] = sorted(x for x in subdirs if not x.startswith((".", "__")) and x not in _SKIP_DIRS)
+            folders.append(d)
+        for d in folders:
+            rel = os.path.relpath(d, code_dir).replace(os.sep, "/")
+            if only and os.path.basename(d) not in only and rel not in only:
                 continue
             if names:
                 hit = next((os.path.join(d, n) for n in names if os.path.isfile(os.path.join(d, n))), None)
@@ -1974,16 +2004,17 @@ def _record_apps(a):
             else:
                 picks = _find_app_files(d)
             if len(picks) == 1:
-                apps.append((os.path.basename(d), picks[0]))
+                apps.append((_app_name(picks[0], code_dir, [n for n, _ in apps]), picks[0]))
             elif len(picks) > 1:
                 unsure.append((d, picks))
     for d, picks in unsure:
         print(f"[mydbg] {d} has several files that start a web app: "
               f"{', '.join(os.path.basename(p) for p in picks)}; none of them was started.\n"
               f"        Name the one to use with --app-file NAME, or list the app files directly:\n"
-              f"        python mydbg_app.py folder1/one.py folder2/other.py ...", file=sys.stderr)
+              f"        python mydbg_app.py folder1/one.py folder2/other.py ...   (or --apps-file my_apps.txt)",
+              file=sys.stderr)
     if not apps:
-        sys.exit(f"[mydbg] found no web app to start in {code_dir} or its subfolders.\n"
+        sys.exit(f"[mydbg] found no web app to start in {code_dir} or any of its subfolders.\n"
                  f"        mydbg_app looks for a .py file that creates a Flask app and runs it (app.run(...)).\n"
                  f"        Or list the app files directly:  python mydbg_app.py folder1/one.py folder2/other.py ...")
     print("[mydbg] apps: " + ", ".join(f"{n} ({os.path.relpath(f, code_dir)})" for n, f in apps), flush=True)
