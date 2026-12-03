@@ -2173,6 +2173,10 @@ def _ctrl_c_on():
         import signal
         if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
             signal.signal(signal.SIGINT, signal.default_int_handler)
+        if hasattr(signal, "SIGBREAK"):
+            # Windows: mydbg_app stops each app with Ctrl+Break, which by default kills the process at once,
+            # before the report is written. Treat it like Ctrl+C instead.
+            signal.signal(signal.SIGBREAK, signal.default_int_handler)
     except (ValueError, OSError):
         pass
 
@@ -2317,10 +2321,12 @@ def _main():
     finally:
         sys.settrace(None)
         threading.settrace(None)
-        old_sigint = None
+        old_sigint = old_sigbreak = None
         try:                                   # a second Ctrl+C must not interrupt writing the report
             import signal
             old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if hasattr(signal, "SIGBREAK"):    # Windows
+                old_sigbreak = signal.signal(signal.SIGBREAK, signal.SIG_IGN)
         except (ValueError, OSError):
             pass
         if sys.stderr.isatty():
@@ -2334,6 +2340,8 @@ def _main():
         if old_sigint is not None:             # Ctrl+C works again (e.g. in a Spyder console)
             try:
                 signal.signal(signal.SIGINT, old_sigint)
+                if old_sigbreak is not None:
+                    signal.signal(signal.SIGBREAK, old_sigbreak)
             except (ValueError, OSError):
                 pass
 
