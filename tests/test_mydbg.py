@@ -424,3 +424,16 @@ def test_a_problem_inside_mydbg_never_breaks_the_recorded_program(tmp_path, monk
     assert results == [2, 4, 6]                           # the program is unaffected
     assert not rec.stack                                  # bookkeeping stayed consistent
     assert [n.name for _, n in rec.roots] == ["outer", "outer", "outer"]   # the rest was recorded
+
+
+def test_sessions_can_live_anywhere(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(ROOT)
+    sys.modules.pop("mydbg", None)
+    import mydbg
+    monkeypatch.delenv("MYDBG_SESSIONS_DIR", raising=False)
+    assert mydbg._sessions_home(str(tmp_path)) == os.path.join(str(tmp_path), "mydbg_sessions")
+    elsewhere = tmp_path / "somewhere" / "sessions"
+    monkeypatch.setenv("MYDBG_SESSIONS_DIR", str(elsewhere))
+    assert mydbg._sessions_home(str(tmp_path)) == str(elsewhere)
+    assert mydbg._take_global_flags(["x", "--sessions-dir", str(tmp_path / "s2"), "y"]) == ["x", "y"]
+    assert os.environ["MYDBG_SESSIONS_DIR"] == str(tmp_path / "s2")
