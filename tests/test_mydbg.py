@@ -437,3 +437,18 @@ def test_sessions_can_live_anywhere(tmp_path, monkeypatch):
     assert mydbg._sessions_home(str(tmp_path)) == str(elsewhere)
     assert mydbg._take_global_flags(["x", "--sessions-dir", str(tmp_path / "s2"), "y"]) == ["x", "y"]
     assert os.environ["MYDBG_SESSIONS_DIR"] == str(tmp_path / "s2")
+
+
+def test_a_recorded_app_stops_and_writes_its_report_when_asked_by_file(tmp_path):
+    import time
+    (tmp_path / "server.py").write_text("import time\n\ndef serve():\n    while True:\n        time.sleep(0.1)\n\n"
+                                        "try:\n    serve()\nexcept KeyboardInterrupt:\n    pass\n")
+    stop = tmp_path / "server.stop"
+    env = dict(os.environ, MYDBG_STOP_FILE=str(stop))
+    p = subprocess.Popen([sys.executable, MYDBG, "record", "--calls-only", "server.py"], cwd=tmp_path, env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    time.sleep(1.5)
+    assert p.poll() is None                                # still serving
+    stop.write_text("")                                    # what mydbg_app does to stop an app (no signals)
+    p.wait(timeout=20)
+    assert (tmp_path / "trace.html").exists()              # the report was written
