@@ -160,6 +160,30 @@ Nothing is then written into the project folder.
 
 ---
 
+## On Windows
+
+Everything works the same; only the window and the paths differ.
+
+- **Use Spyder's own Python.** The surest way: in a Spyder console run `import sys; print(sys.executable)`,
+  and use the path it prints instead of `python`:
+
+  ```
+  cd /d "C:\Users\you\Projects\retail_platform"
+  "C:\Users\you\anaconda3\envs\myenv\python.exe" C:\tools\mydbg_app.py --apps-file my_apps.txt
+  ```
+
+  Or open **Anaconda Prompt** (a normal Command Prompt often doesn't know `conda`) and run
+  `conda activate myenv` first; then `python ...` works as in the examples.
+- **Paths:** backslashes are fine, and so are forward slashes. Put paths with spaces in double quotes.
+  In `my_apps.txt`, write one path per line as usual (`services\storefront\start_storefront.py`).
+- **Stopping:** press Ctrl+C once in that window, as on a Mac; each app writes its report before it stops.
+- **Searching your code** (instead of `grep`):
+  `findstr /s /n /i "MAX_CONTENT_LENGTH MAX_FORM config.from_" *.py`
+- **Setting the default folders** (instead of `export`), once, in that window or in your user
+  environment variables: `set MYDBG_OUT_DIR=C:\mydbg_output\retail`
+
+---
+
 ## Way 2: keep using your Spyder consoles
 
 If you prefer starting each app in its own Spyder console, start it **through mydbg**. In the console
