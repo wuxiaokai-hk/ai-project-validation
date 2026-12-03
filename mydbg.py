@@ -36,6 +36,9 @@ mydbg.py - validate a Python project you did not write line by line (for example
                (the app file in each folder is found automatically: the .py file that creates a Flask
                app and starts it, in any subfolder; or list the files you run in Spyder:
                python mydbg.py record-apps f1/x.py f2/sub/y.py ...   or   --apps-file my_apps.txt)
+               --out-dir DIR (where the reports go; default mydbg_traces in the folder you run from, or MYDBG_OUT_DIR)
+               --sessions-dir DIR (where named sessions live; default next to the reports folder, or set
+               MYDBG_SESSIONS_DIR)
                --cwd DIR (run every app in DIR, e.g. the project folder, if your code opens files
                relative to it; default: each app in its own folder, like Spyder)
                --session NAME (run saved session(s) instead of clicking: NAME, a,b, all, or no
@@ -1845,7 +1848,13 @@ if __name__ == "__main__":
 
 
 def _sessions_home(near):
-    """Where named sessions live: <project>/mydbg_sessions (next to mydbg_traces and code)."""
+    """Where named sessions live: --sessions-dir / MYDBG_SESSIONS_DIR if set, else mydbg_sessions next to the
+    traces folder (by default: in the project folder)."""
+    if os.environ.get("MYDBG_SESSIONS_DIR"):
+        return os.path.abspath(os.path.expanduser(os.environ["MYDBG_SESSIONS_DIR"]))
+    if os.path.basename(os.path.normpath(near)) == "mydbg_sessions" or (
+            os.path.isdir(near) and any(os.path.isfile(os.path.join(near, d, "session.py")) for d in os.listdir(near))):
+        return os.path.abspath(near)                     # already the sessions folder
     return os.path.join(near, "mydbg_sessions")
 
 
@@ -2055,11 +2064,13 @@ def _record_apps(a):
                  f"        Or list the app files directly:  python mydbg_app.py folder1/one.py folder2/other.py ...")
     print("[mydbg] apps: " + ", ".join(f"{n} ({os.path.relpath(f, code_dir)})" for n, f in apps), flush=True)
     project = os.path.dirname(code_dir)
-    sessions = None if session_spec is False else _resolve_sessions(session_spec, _sessions_home(project))
+    out_dir = os.path.abspath(os.path.expanduser(out_dir or os.environ.get("MYDBG_OUT_DIR")
+                                                 or os.path.join(os.getcwd(), "mydbg_traces")))
+    sessions = None if session_spec is False else \
+        _resolve_sessions(session_spec, _sessions_home(os.path.dirname(out_dir)))
     if not any(o in pass_opts for o in ("--all", "--calls-only", "--detail")):
         calls_only, detail = _ask_how_much()
         pass_opts += ["--calls-only"] if calls_only else (["--detail", detail] if detail else ["--all"])
-    out_dir = os.path.abspath(out_dir or os.path.join(project, "mydbg_traces"))
     if cwd and not os.path.isdir(cwd):
         sys.exit(f"[mydbg] --cwd folder not found: {cwd}")
     pass_opts = pass_opts + (["--cwd-for-apps", cwd] if cwd else [])
@@ -2166,9 +2177,21 @@ def _ctrl_c_on():
         pass
 
 
+def _take_global_flags(a):
+    """--sessions-dir DIR anywhere on the command line (sets MYDBG_SESSIONS_DIR for this run)."""
+    a = list(a)
+    if "--sessions-dir" in a:
+        k = a.index("--sessions-dir")
+        if k + 1 >= len(a):
+            sys.exit("[mydbg] --sessions-dir needs a folder")
+        os.environ["MYDBG_SESSIONS_DIR"] = os.path.abspath(os.path.expanduser(a[k + 1]))
+        del a[k:k + 2]
+    return a
+
+
 def _main():
     _ctrl_c_on()
-    a = sys.argv[1:]
+    a = _take_global_flags(sys.argv[1:])
     if a and a[0] == "record-apps":
         return _record_apps(a[1:])
     if a and a[0] == "make-script":

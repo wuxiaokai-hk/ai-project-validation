@@ -170,24 +170,26 @@ started in its own console, start them all at once, each one recorded. Name the 
 Spyder, keep them in a list file, or give the folder that contains them:
 
 ```
-python mydbg_app.py src/web/frontend/run_front.py src/services/model/model_server.py
+python mydbg_app.py services/storefront/start_storefront.py services/pricing/engine/pricing_server.py
 python mydbg_app.py --apps-file my_apps.txt          # one app file per line
-python mydbg_app.py src                              # finds every .py file that creates a Flask app and runs it
+python mydbg_app.py .                                # finds every .py file that creates a Flask app and runs it
 ```
 
 (`python mydbg.py record-apps ...` is the same command; keep `mydbg_app.py` next to `mydbg.py`.)
 
 Then use the website as usual: pick options, click Run, as often as you like. When done, press **Ctrl+C**
-once in that terminal. Each app writes its own report and saved calls to `mydbg_traces/` in the project
-folder, named after the app's folder: `mydbg_traces/model.html` and `mydbg_traces/model_calls/`, and so on.
+once in that terminal. Each app writes its own report and saved calls to `mydbg_traces/` in the folder
+you ran the command from (or `--out-dir DIR` / `MYDBG_OUT_DIR`), named after the app's folder:
+`mydbg_traces/engine.html` and `mydbg_traces/engine_calls/`, and so on.
 
 | Option | What it does |
 |---|---|
-| `--only frontend,model` | Start only these of the apps found |
+| `--only storefront,engine` | Start only these of the apps found |
 | `--apps-file my_apps.txt` | The app files to start, one per line (relative to the list file) |
 | `--cwd .` | Run every app in this folder (e.g. the project folder) instead of its own folder, if your code opens files relative to it |
 | `--app-file main.py` | The app file's name in each folder, if automatic detection picks the wrong one |
-| `--out-dir DIR` | Where the reports go |
+| `--out-dir DIR` | Where the reports go (any folder; or set `MYDBG_OUT_DIR` once) |
+| `--sessions-dir DIR` | Where saved sessions live (or set `MYDBG_SESSIONS_DIR` once) |
 | `--all`, `--calls-only`, `--detail A,B`, `--max-calls N`, … | As in record mode, applied to every app |
 
 Notes:
@@ -199,19 +201,19 @@ Notes:
   it made.
 - Flask's auto-reloader is turned off while recording (it would restart the app in a process that is not
   recorded). Restart `record-apps` to pick up code edits.
-- One app can also be recorded on its own: `python mydbg.py record --root src src/services/model/model_server.py`.
+- One app can also be recorded on its own: `python mydbg.py record --root . services/pricing/engine/pricing_server.py`.
 
 **Replay a click without the browser.** Load the route call and rerun it: mydbg recreates the same request.
 
 ```python
-c = load_call(5, folder="mydbg_traces/model_calls")     # the /forecast route, from one click
+c = load_call(5, folder="mydbg_traces/engine_calls")     # the /quote route, from one click
 c.check()                                                # same request -> same response?
-c.rerun(_request={"scenario": "upside", "lgd": 0.6})      # the same click with other options
-load_call(8, folder="mydbg_traces/model_calls").rerun(lgd=0.6)   # or any model call inside it
+c.rerun(_request={"season": "regular", "discount": 0.25})  # the same click with other options
+load_call(8, folder="mydbg_traces/engine_calls").rerun(discount=0.25)   # or any call inside it
 ```
 
-If the route calls another app over HTTP (for example the data app), that app must be running for the
-route replay; replaying the model calls inside it needs no app at all.
+If the route calls another app over HTTP (for example the inventory app), that app must be running for the
+route replay; replaying the calls inside it needs no app at all.
 
 **Repeat a whole session without the browser** (logins, file uploads, options, Run, downloads):
 `python mydbg_app.py make-script mydbg_traces --name NAME` saves every request the browser sent (to any app, in order) as an editable session

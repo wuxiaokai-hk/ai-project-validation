@@ -12,6 +12,9 @@ mydbg_app.py - record a project made of several web apps (e.g. Flask), each app 
     python mydbg_app.py code --session                 # choose from the list
     python mydbg_app.py code --session baseline,downside   (or: --session all)
 
+Reports go to mydbg_traces/ in the folder you run from, unless you say otherwise:  --out-dir ~/somewhere/traces
+(or set MYDBG_OUT_DIR once). Named sessions: --sessions-dir ~/somewhere/sessions (or MYDBG_SESSIONS_DIR).
+
 Same as:  python mydbg.py record-apps code ...   Keep this file next to mydbg.py.
 """
 import os
@@ -25,9 +28,10 @@ if __name__ == "__main__":
         print(__doc__)
         sys.exit(1)
     mydbg._ctrl_c_on()
-    if sys.argv[1] == "make-script":
-        mydbg._make_session_script(sys.argv[2:])
-    elif sys.argv[1] == "sessions":
-        mydbg._print_sessions(mydbg._sessions_home(os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else ".")))
+    args = mydbg._take_global_flags(sys.argv[1:])
+    if args and args[0] == "make-script":
+        mydbg._make_session_script(args[1:])
+    elif args and args[0] == "sessions":
+        mydbg._print_sessions(mydbg._sessions_home(os.path.abspath(args[1] if len(args) > 1 else ".")))
     else:
-        mydbg._record_apps(sys.argv[1:])
+        mydbg._record_apps(args)
