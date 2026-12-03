@@ -9,12 +9,16 @@ website is used in the browser:
 
 ```
 my_project/
-└── code/
-    ├── a_front/app.py     ← the website you open in the browser
-    ├── b_model/app.py     ← apps the website calls
+└── code/                    ← "the folder with the apps" (yours may have another name)
+    ├── a_front/run_front.py   ← the website you open in the browser
+    ├── b_model/server.py      ← apps the website calls
     ├── c_data/app.py
-    └── d_tools/app.py
+    └── d_tools/main.py
 ```
+
+The folder and file names don't matter: in each folder, mydbg_app finds the `.py` file that creates a
+Flask app and starts it (`app.run(...)`), and prints which files it picked. In the commands below, replace
+`code` with the name of your folder.
 
 It works with Flask apps (`app = Flask(__name__)` ... `app.run(...)`). It can also turn your clicks into a
 script that repeats them (uploads, options, Run, downloads) without the browser.
@@ -70,6 +74,7 @@ python ~/tools/mydbg_app.py code --only a_front,b_model     # only some apps
 python ~/tools/mydbg_app.py code --calls-only              # skip the question: calls only
 python ~/tools/mydbg_app.py code --detail forecast         # skip the question: detail inside forecast
 python ~/tools/mydbg_app.py code --out-dir ~/traces/run1   # where the reports go
+python ~/tools/mydbg_app.py code/a_front/run_front.py code/b_model/server.py   # or name the app files
 python ~/tools/mydbg_app.py code --root .                  # your code also lives outside code/
 ```
 
@@ -235,7 +240,8 @@ HTTP to be running (e.g. the data app).
 | Problem | Fix |
 |---|---|
 | `Address already in use` | The app is still running elsewhere (Spyder): stop it, start again |
-| A report is empty or missing an app | Make sure that app's folder is under `code/` and has `app.py` (or use `--app-file main.py`) |
+| `can't find the folder 'code'` | Use the name of *your* folder with the apps, and run the command from the folder that contains it (or give its full path) |
+| An app is missing from the `apps:` line | Its file wasn't recognised, or its folder has several app files: name it with `--app-file NAME`, or list the app files directly |
 | Some of my functions don't show up | They live outside `code/` (e.g. a shared `utils/` folder): add `--root` with the folder that contains all your code, e.g. `--root ~/Downloads/my_project` |
 | `ModuleNotFoundError` | Wrong environment: activate the one you use in Spyder |
 | Replaying a click fails with `ConnectionError` | Start the apps that click calls (e.g. the data app), or replay the model calls inside it instead |

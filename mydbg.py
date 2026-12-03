@@ -32,7 +32,9 @@ mydbg.py - validate a Python project you did not write line by line (for example
 
    Web apps (e.g. several Flask apps in code/<app>/app.py): start them all, each recorded,
       python mydbg.py record-apps code            (Ctrl+C when done -> mydbg_traces/<app>.html)
-      options: --only a,b   --app-file app.py   --out-dir DIR   --root DIR (default: the code folder)
+      options: --only a,b   --app-file NAME(S)   --out-dir DIR   --root DIR (default: the code folder)
+               (the app file in each folder is found automatically: the .py file that creates a Flask
+               app and starts it; or list the files: python mydbg.py record-apps f1/x.py f2/y.py ...)
                --session NAME (run saved session(s) instead of clicking: NAME, a,b, all, or no
                name to choose from the list); reports go to mydbg_traces/runs/NAME/
                and the recording options above
@@ -1872,10 +1874,37 @@ def _resolve_sessions(spec, home):
     return out
 
 
+def _find_app_files(folder):
+    """The .py file(s) in `folder` (not its subfolders) that create a Flask app and start it."""
+    import re
+    best, found = 0, []
+    for fn in sorted(os.listdir(folder)):
+        p = os.path.join(folder, fn)
+        if not fn.endswith(".py") or fn.startswith(("test_", "mydbg", "setup", "conftest")) or not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8", errors="ignore") as f:
+                src = f.read()
+        except OSError:
+            continue
+        creates = bool(re.search(r"\bFlask\s*\(", src))
+        runs = bool(re.search(r"\.run(_server)?\s*\(", src)) or "run_simple(" in src or "serve(" in src
+        main = "__main__" in src
+        score = (3 if creates else 0) + (2 if runs else 0) + (1 if main else 0)
+        if score < 5:                                       # must create an app and start it
+            continue
+        if score > best:
+            best, found = score, [p]
+        elif score == best:
+            found.append(p)
+    return found
+
+
 def _record_apps(a):
     """python mydbg.py record-apps CODE_DIR [options]: start every app under CODE_DIR, each one recorded.
     With --session NAME(s): run saved sessions instead of clicking (each in a fresh start of the apps)."""
-    pass_opts, code_dir, app_file, only, out_dir, root = [], None, "app.py", None, None, None
+    pass_opts, code_dir, app_file, only, out_dir, root = [], None, None, None, None, None
+    app_files = []                                          # .py files given directly
     session_spec = False
     with_value = {"--max-calls", "--max-lines", "--rows", "--max-mb", "--skip", "--detail"}
     i = 0
@@ -1890,7 +1919,10 @@ def _record_apps(a):
         elif x == "--root":
             root = os.path.abspath(a[i + 1]); i += 2
         elif x == "--session":
-            if i + 1 < len(a) and not a[i + 1].startswith("--") and (code_dir is not None or i + 2 < len(a)):
+            nxt = a[i + 1] if i + 1 < len(a) else None
+            folder_next = nxt is not None and code_dir is None and not app_files and os.path.isdir(nxt) \
+                and i + 2 >= len(a)                          # "--session FOLDER": no name, then the folder
+            if nxt is not None and not nxt.startswith("--") and not nxt.endswith(".py") and not folder_next:
                 session_spec = a[i + 1]; i += 2
             else:
                 session_spec = ""; i += 1              # no name given: choose from the list
@@ -1898,10 +1930,19 @@ def _record_apps(a):
             pass_opts += [x, a[i + 1]]; i += 2
         elif x in ("--all", "--calls-only"):
             pass_opts.append(x); i += 1
+        elif x.endswith(".py"):
+            app_files.append(os.path.abspath(x)); i += 1
         elif code_dir is None:
             code_dir = os.path.abspath(x); i += 1
         else:
             sys.exit(f"[mydbg] unexpected argument: {x}")
+    missing_files = [f for f in app_files if not os.path.isfile(f)]
+    if missing_files:
+        sys.exit(f"[mydbg] can't find: {', '.join(missing_files)} (you are in {os.getcwd()})")
+    if app_files and not code_dir:
+        code_dir = os.path.commonpath([os.path.dirname(f) for f in app_files])
+        if len(app_files) == 1:
+            code_dir = os.path.dirname(code_dir)
     if code_dir and not os.path.isdir(code_dir):
         here = os.getcwd()
         subs = [d for d in sorted(os.listdir(here)) if os.path.isdir(d) and not d.startswith(".")][:12]
@@ -1912,15 +1953,40 @@ def _record_apps(a):
                  f"        Go to your project folder first (cd ...), or give the full path to the code folder, e.g.\n"
                  f"        python mydbg_app.py \"/Users/you/Downloads/my project/code\"")
     if not code_dir:
-        sys.exit("[mydbg] usage: python mydbg_app.py CODE_FOLDER [--session NAME] [--only a,b] [--app-file app.py] "
+        sys.exit("[mydbg] usage: python mydbg_app.py FOLDER_WITH_THE_APPS [--session NAME] [--only a,b] [--app-file NAME] "
                  "[--out-dir DIR] [--all | --calls-only | --detail A,B]")
-    apps = []
-    for d in [code_dir] + sorted(os.path.join(code_dir, n) for n in os.listdir(code_dir)):
-        f = os.path.join(d, app_file)
-        if os.path.isdir(d) and os.path.isfile(f) and (not only or os.path.basename(d) in only):
-            apps.append((os.path.basename(d), f))
+    apps, unsure = [], []
+    if app_files:                                           # the app files you listed
+        for f in app_files:
+            name = os.path.basename(os.path.dirname(f))
+            if any(n == name for n, _ in apps) or os.path.dirname(f) == code_dir:
+                name = os.path.splitext(os.path.basename(f))[0]
+            apps.append((name, f))
+    else:                                                   # find the app file in each folder
+        names = [n.strip() for n in app_file.split(",")] if app_file else None
+        for d in [code_dir] + sorted(os.path.join(code_dir, n) for n in os.listdir(code_dir)):
+            if not os.path.isdir(d) or os.path.basename(d).startswith((".", "__")) or \
+                    (only and os.path.basename(d) not in only):
+                continue
+            if names:
+                hit = next((os.path.join(d, n) for n in names if os.path.isfile(os.path.join(d, n))), None)
+                picks = [hit] if hit else []
+            else:
+                picks = _find_app_files(d)
+            if len(picks) == 1:
+                apps.append((os.path.basename(d), picks[0]))
+            elif len(picks) > 1:
+                unsure.append((d, picks))
+    for d, picks in unsure:
+        print(f"[mydbg] {d} has several files that start a web app: "
+              f"{', '.join(os.path.basename(p) for p in picks)}; none of them was started.\n"
+              f"        Name the one to use with --app-file NAME, or list the app files directly:\n"
+              f"        python mydbg_app.py folder1/one.py folder2/other.py ...", file=sys.stderr)
     if not apps:
-        sys.exit(f"[mydbg] no {app_file} found in {code_dir} or its subfolders")
+        sys.exit(f"[mydbg] found no web app to start in {code_dir} or its subfolders.\n"
+                 f"        mydbg_app looks for a .py file that creates a Flask app and runs it (app.run(...)).\n"
+                 f"        Or list the app files directly:  python mydbg_app.py folder1/one.py folder2/other.py ...")
+    print("[mydbg] apps: " + ", ".join(f"{n} ({os.path.relpath(f, code_dir)})" for n, f in apps), flush=True)
     project = os.path.dirname(code_dir)
     sessions = None if session_spec is False else _resolve_sessions(session_spec, _sessions_home(project))
     if not any(o in pass_opts for o in ("--all", "--calls-only", "--detail")):
