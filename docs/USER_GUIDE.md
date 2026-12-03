@@ -185,6 +185,7 @@ folder, named after the app's folder: `mydbg_traces/model.html` and `mydbg_trace
 |---|---|
 | `--only frontend,model` | Start only these of the apps found |
 | `--apps-file my_apps.txt` | The app files to start, one per line (relative to the list file) |
+| `--cwd .` | Run every app in this folder (e.g. the project folder) instead of its own folder, if your code opens files relative to it |
 | `--app-file main.py` | The app file's name in each folder, if automatic detection picks the wrong one |
 | `--out-dir DIR` | Where the reports go |
 | `--all`, `--calls-only`, `--detail A,B`, `--max-calls N`, … | As in record mode, applied to every app |

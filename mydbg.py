@@ -36,6 +36,8 @@ mydbg.py - validate a Python project you did not write line by line (for example
                (the app file in each folder is found automatically: the .py file that creates a Flask
                app and starts it, in any subfolder; or list the files you run in Spyder:
                python mydbg.py record-apps f1/x.py f2/sub/y.py ...   or   --apps-file my_apps.txt)
+               --cwd DIR (run every app in DIR, e.g. the project folder, if your code opens files
+               relative to it; default: each app in its own folder, like Spyder)
                --session NAME (run saved session(s) instead of clicking: NAME, a,b, all, or no
                name to choose from the list); reports go to mydbg_traces/runs/NAME/
                and the recording options above
@@ -686,6 +688,37 @@ class Recorder:
 
     # -- tracing
     def global_trace(self, frame, event, arg):
+        """Safe wrapper: a problem inside mydbg must never reach your code. The call is just not recorded."""
+        st = self.stack
+        depth = len(st)
+        try:
+            return self._global_trace(frame, event, arg)
+        except Exception as e:
+            del st[depth:]                       # undo a half-started call
+            self._internal_error(e, frame)
+            return None
+
+    def local_trace(self, frame, event, arg):
+        st = self.stack
+        depth = len(st)
+        try:
+            return self._local_trace(frame, event, arg)
+        except Exception as e:
+            if event == "return" and len(st) == depth and st:
+                st.pop()                         # keep the call stack right
+            self._internal_error(e, frame)
+            return self.local_trace
+
+    def _internal_error(self, e, frame):
+        key = (type(e).__name__, str(e)[:80])
+        self._errors = getattr(self, "_errors", {})
+        self._errors[key] = self._errors.get(key, 0) + 1
+        if self._errors[key] == 1 and len(self._errors) <= 5:
+            print(f"[mydbg] note: could not record part of {frame.f_code.co_name}() "
+                  f"({os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}): {type(e).__name__}: {e}. "
+                  f"Your code is not affected; mydbg skips what it can't record.", file=sys.stderr)
+
+    def _global_trace(self, frame, event, arg):
         if event != "call" or not self.mine(frame.f_code.co_filename):
             return None
         code = frame.f_code
@@ -740,7 +773,7 @@ class Recorder:
                                   for p in patterns)
         return r
 
-    def local_trace(self, frame, event, arg):
+    def _local_trace(self, frame, event, arg):
         node = self.stack[-1]
         if node.hidden:
             if event == "return":
@@ -1922,6 +1955,7 @@ def _record_apps(a):
     """python mydbg.py record-apps CODE_DIR [options]: start every app under CODE_DIR, each one recorded.
     With --session NAME(s): run saved sessions instead of clicking (each in a fresh start of the apps)."""
     pass_opts, code_dir, app_file, only, out_dir, root = [], None, None, None, None, None
+    cwd = None                                              # None: each app runs in its own folder
     app_files = []                                          # .py files given directly
     session_spec = False
     with_value = {"--max-calls", "--max-lines", "--rows", "--max-mb", "--skip", "--detail"}
@@ -1947,6 +1981,8 @@ def _record_apps(a):
             out_dir = a[i + 1]; i += 2
         elif x == "--root":
             root = os.path.abspath(a[i + 1]); i += 2
+        elif x == "--cwd":
+            cwd = os.path.abspath(a[i + 1]); i += 2
         elif x == "--session":
             nxt = a[i + 1] if i + 1 < len(a) else None
             folder_next = nxt is not None and code_dir is None and not app_files and os.path.isdir(nxt) \
@@ -2024,6 +2060,9 @@ def _record_apps(a):
         calls_only, detail = _ask_how_much()
         pass_opts += ["--calls-only"] if calls_only else (["--detail", detail] if detail else ["--all"])
     out_dir = os.path.abspath(out_dir or os.path.join(project, "mydbg_traces"))
+    if cwd and not os.path.isdir(cwd):
+        sys.exit(f"[mydbg] --cwd folder not found: {cwd}")
+    pass_opts = pass_opts + (["--cwd-for-apps", cwd] if cwd else [])
     if not sessions:
         return _run_apps_once(apps, pass_opts, root or code_dir, out_dir, None)
     for k, (name, path) in enumerate(sessions, 1):
@@ -2038,13 +2077,17 @@ def _run_apps_once(apps, pass_opts, root, out_dir, session):
     import signal
     import subprocess
     os.makedirs(out_dir, exist_ok=True)
-    procs, ready = [], set()
+    procs, ready, hints = [], set(), {}
     env = dict(os.environ, PYTHONUNBUFFERED="1", MYDBG_NO_ASK="1", MYDBG_WEB="1")
     win = os.name == "nt"
+    run_in = None
+    if "--cwd-for-apps" in pass_opts:
+        k = pass_opts.index("--cwd-for-apps")
+        run_in, pass_opts = pass_opts[k + 1], pass_opts[:k] + pass_opts[k + 2:]
     for name, f in apps:
         cmd = [sys.executable, _THIS, "record", *pass_opts, "--root", root,
                "--out", os.path.join(out_dir, name + ".html"), f]
-        p = subprocess.Popen(cmd, cwd=os.path.dirname(f), env=env, stdout=subprocess.PIPE,
+        p = subprocess.Popen(cmd, cwd=run_in or os.path.dirname(f), env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, bufsize=1,
                              creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if win else 0)
         procs.append((name, p))
@@ -2054,6 +2097,12 @@ def _run_apps_once(apps, pass_opts, root, out_dir, session):
                 if "Running on http" in line:
                     ready.add(name)
                 sys.stdout.write(f"[{name}] {line}")
+                if "FileNotFoundError" in line and "'/" not in line and not hints.get("cwd") and not run_in:
+                    hints["cwd"] = True                 # a relative path: the app may expect another folder
+                    sys.stdout.write(
+                        f"[mydbg] hint: {name} couldn't find a file by a relative path. Each app runs in its own "
+                        f"folder (like Spyder's default). If your code opens files relative to the project "
+                        f"folder, stop with Ctrl+C and start again with  --cwd <project folder>  (e.g. --cwd .)\n")
                 sys.stdout.flush()
         threading.Thread(target=pump, daemon=True).start()
     print(f"[mydbg] started {len(procs)} app(s), each recorded: {', '.join(n for n, _ in procs)}", flush=True)
