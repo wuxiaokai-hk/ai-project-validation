@@ -175,6 +175,12 @@ python mydbg_app.py --apps-file my_apps.txt          # one app file per line
 python mydbg_app.py .                                # finds every .py file that creates a Flask app and runs it
 ```
 
+Easier: run `python mydbg_app.py init` once in the project folder. It writes `mydbg_app.ini`, which
+lists the apps and options (record mode, cwd, output folder, which app is the website). After that, plain
+`python mydbg_app.py` checks Python, Flask, ports, imports and relative data files first, opens the website
+when the apps are ready, and on Ctrl+C writes `mydbg_traces/index.html`, which links every report.
+`python mydbg_app.py check` runs only the check-up.
+
 (`python mydbg.py record-apps ...` is the same command; keep `mydbg_app.py` next to `mydbg.py`.)
 
 Then use the website as usual: pick options, click Run, as often as you like. When done, press **Ctrl+C**

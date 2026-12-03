@@ -1852,6 +1852,9 @@ if __name__ == "__main__":
 '''
 
 
+import re  # noqa: E402  (used by the app launcher)
+
+
 def _sessions_home(near):
     """Where named sessions live: --sessions-dir / MYDBG_SESSIONS_DIR if set, else mydbg_sessions next to the
     traces folder (by default: in the project folder)."""
@@ -1965,9 +1968,371 @@ def _find_app_files(folder):
     return found
 
 
+SETTINGS_NAME = "mydbg_app.ini"
+
+_SETTINGS_TEMPLATE = """# mydbg_app settings for this project. Run from this folder:   python <path to>/mydbg_app.py
+# Lines starting with # are comments. Paths are relative to this file's folder.
+
+[apps]
+# The app files you run in Spyder, one per line (any folders, any number).
+{apps}
+
+[options]
+# How much to record: calls (fast: every call with inputs and outputs) or everything (also every code line)
+record = calls
+# Code lines only inside these functions / files (and what they call), e.g.  detail = quote_price, rules.py
+# detail =
+# Where the apps run. "." = this folder (use it if your code opens files relative to the project folder).
+# Leave it out to run each app in its own folder, like Spyder does by default.
+# cwd = .
+# Which code counts as yours (is recorded). Default: the folder that contains all the apps.
+# root = .
+# Where reports go (default: mydbg_traces in this folder). Any folder, e.g. ~/mydbg_output/this_project
+# out_dir = mydbg_traces
+# Where saved sessions live (default: next to the reports folder)
+# sessions_dir =
+# The app you open in the browser (opened automatically when everything is ready). Default: the first app above.
+{website}
+# Open the website when the apps are ready, and the reports index when you stop: yes / no
+open_browser = yes
+# Check Python, ports, imports and files before starting: yes / no
+check = yes
+"""
+
+
+def _find_settings(start):
+    """mydbg_app.ini in `start` or any folder above it."""
+    d = os.path.abspath(start)
+    while True:
+        f = os.path.join(d, SETTINGS_NAME)
+        if os.path.isfile(f):
+            return f
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def _settings_to_args(path):
+    """Turn mydbg_app.ini into command-line arguments (command-line arguments given later win)."""
+    import configparser
+    cp = configparser.ConfigParser(allow_no_value=True, delimiters=("=",), inline_comment_prefixes=("#", ";"),
+                                   interpolation=None)
+    cp.optionxform = str                                  # keep paths as written
+    try:
+        with open(path, encoding="utf-8") as f:
+            cp.read_file(f)
+    except (configparser.Error, OSError) as e:
+        sys.exit(f"[mydbg] can't read {path}: {e}")
+    base = os.path.dirname(os.path.abspath(path))
+
+    def here(p):
+        p = os.path.expanduser(p.strip().strip('"').strip("'"))
+        return os.path.abspath(p if os.path.isabs(p) else os.path.join(base, p))
+    args = []
+    if cp.has_section("apps"):
+        for line in cp["apps"]:
+            if line.strip():
+                args.append(here(line))
+    o = cp["options"] if cp.has_section("options") else {}
+
+    def get(k):
+        v = o.get(k) if o else None
+        return v.strip() if isinstance(v, str) and v.strip() else None
+    if get("folder"):
+        args.append(here(get("folder")))
+    rec = (get("record") or "").lower()
+    if get("detail"):
+        args += ["--detail", get("detail")]
+    elif rec in ("calls", "calls only", "calls-only", "c"):
+        args.append("--calls-only")
+    elif rec in ("everything", "all", "full"):
+        args.append("--all")
+    for key, flag in (("cwd", "--cwd"), ("root", "--root"), ("out_dir", "--out-dir")):
+        if get(key):
+            args += [flag, here(get(key))]
+    for key, flag in (("only", "--only"), ("max_calls", "--max-calls"), ("max_mb", "--max-mb"),
+                      ("skip", "--skip"), ("website", "--website")):
+        if get(key):
+            args += [flag, get(key)]
+    if get("sessions_dir") and not os.environ.get("MYDBG_SESSIONS_DIR"):
+        os.environ["MYDBG_SESSIONS_DIR"] = here(get("sessions_dir"))
+    if (get("open_browser") or "yes").lower() in ("no", "false", "0", "off"):
+        args.append("--no-open")
+    if (get("check") or "yes").lower() in ("no", "false", "0", "off"):
+        args.append("--no-check")
+    return args
+
+
+def _discover_apps(code_dir, only=None, app_file=None):
+    """Find the app files under code_dir (any depth). Returns (apps, folders_with_several_candidates)."""
+    apps, unsure = [], []
+    names = [n.strip() for n in app_file.split(",")] if app_file else None
+    folders = []
+    for d, subdirs, _ in os.walk(code_dir):
+        subdirs[:] = sorted(x for x in subdirs if not x.startswith((".", "__")) and x not in _SKIP_DIRS)
+        folders.append(d)
+    for d in folders:
+        rel = os.path.relpath(d, code_dir).replace(os.sep, "/")
+        if only and os.path.basename(d) not in only and rel not in only:
+            continue
+        if names:
+            hit = next((os.path.join(d, n) for n in names if os.path.isfile(os.path.join(d, n))), None)
+            picks = [hit] if hit else []
+        else:
+            picks = _find_app_files(d)
+        if len(picks) == 1:
+            apps.append((_app_name(picks[0], code_dir, [n for n, _ in apps]), picks[0]))
+        elif len(picks) > 1:
+            unsure.append((d, picks))
+    return apps, unsure
+
+
+def _guess_website(apps):
+    """Which app is the website you open in the browser: pages (templates / render_template / HTML),
+    a home page route, a name like front/web/ui/site/store/portal/dashboard."""
+    import re
+    best, pick = -1, apps[0][0]
+    for name, f in apps:
+        try:
+            with open(f, encoding="utf-8", errors="ignore") as fh:
+                src = fh.read()
+        except OSError:
+            continue
+        score = 0
+        score += 3 if os.path.isdir(os.path.join(os.path.dirname(f), "templates")) else 0
+        score += 3 if "render_template" in src or "<html" in src.lower() or "<form" in src.lower() else 0
+        score += 1 if re.search(r"""route\(\s*["']/["']""", src) else 0
+        score += 2 if re.search(r"front|web|ui|site|store|portal|dashboard|gui|client",
+                                name + " " + os.path.basename(f), re.I) else 0
+        if score > best:
+            best, pick = score, name
+    return pick
+
+
+def _init_settings(a):
+    """python mydbg_app.py init [folder]: write a starter mydbg_app.ini with the apps found."""
+    folder = os.path.abspath(next((x for x in a if not x.startswith("--")), "."))
+    target = os.path.join(os.getcwd(), SETTINGS_NAME)
+    if os.path.exists(target) and "--force" not in a:
+        sys.exit(f"[mydbg] {target} already exists (edit it, or add --force to replace it)")
+    apps, unsure = _discover_apps(folder)
+    if apps:                                               # the website first: it is the one you open
+        web = _guess_website(apps)
+        apps = [x for x in apps if x[0] == web] + [x for x in apps if x[0] != web]
+    lines = [os.path.relpath(f, os.getcwd()).replace(os.sep, "/") for _, f in apps]
+    for d, picks in unsure:
+        lines.append(f"# {os.path.relpath(d, os.getcwd())}: several candidates, keep one:")
+        lines += ["# " + os.path.relpath(p, os.getcwd()).replace(os.sep, "/") for p in picks]
+    if not lines:
+        lines = ["# no apps found automatically: add the files you run in Spyder here, e.g.",
+                 "# services/storefront/start_storefront.py"]
+    website = f"website = {apps[0][0]}" if apps else "# website ="
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(_SETTINGS_TEMPLATE.format(apps="\n".join(lines), website=website))
+    print(f"[mydbg] wrote {target}")
+    for n, f in apps:
+        print(f"         {n:<16} {os.path.relpath(f, os.getcwd())}")
+    print("[mydbg] check the [apps] list and the options, then start with:   python <path to>/mydbg_app.py")
+
+
+def _check_apps(apps, run_in, root, quiet_ok=False):
+    """Check before starting: Python and Flask, each app's file, port, imports and the files it reads.
+    Prints what it finds; returns False if something will certainly fail."""
+    import ast
+    import re
+    import socket
+    from importlib.metadata import version, PackageNotFoundError
+    ok = True
+    print(f"[mydbg] check-up: Python {sys.version.split()[0]} ({sys.executable})")
+    for pkg in ("flask", "werkzeug"):
+        try:
+            print(f"           {pkg} {version(pkg)}")
+        except PackageNotFoundError:
+            print(f"           {pkg}: NOT installed in this Python - wrong environment?")
+            ok = False
+    seen_ports = {}
+    for name, f in apps:
+        problems, notes = [], []
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                src = fh.read()
+            tree = ast.parse(src, f)
+        except SyntaxError as e:
+            print(f"   [x] {name}: syntax error in {os.path.basename(f)} line {e.lineno}: {e.msg}")
+            ok = False
+            continue
+        app_dir = os.path.dirname(f)
+        where = run_in or app_dir
+        # port
+        for m in re.finditer(r"\bport\b\s*[=:]\s*(\d{2,5})", src, re.I):
+            port = int(m.group(1))
+            if port in seen_ports and seen_ports[port] != name:
+                problems.append(f"port {port} is also used by {seen_ports[port]}")
+            seen_ports[port] = name
+            with socket.socket() as s:
+                s.settimeout(0.3)
+                if s.connect_ex(("127.0.0.1", port)) == 0:
+                    problems.append(f"port {port} is already in use - is this app still running in Spyder?")
+            break
+        # imports
+        paths = [app_dir, root or app_dir, where] + sys.path
+        missing = set()
+        for node in tree.body:
+            mods = []
+            if isinstance(node, ast.Import):
+                mods = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                mods = [node.module.split(".")[0]]
+            for mod in mods:
+                if mod in sys.builtin_module_names or mod in missing:
+                    continue
+                found = any(os.path.exists(os.path.join(p, mod + ".py")) or os.path.isdir(os.path.join(p, mod))
+                            for p in paths[:3]) or importlib.util.find_spec(mod) is not None
+                if not found:
+                    missing.add(mod)
+        if missing:
+            problems.append(f"can't import {', '.join(sorted(missing))} in this Python - wrong environment, "
+                            f"or a folder Spyder adds to the path (use --root / --cwd)")
+        # files read by a relative path
+        rel_files = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                v = node.value
+                if re.fullmatch(r"[\w.\-]+(/[\w.\-]+)*\.(csv|xlsx?|json|ya?ml|ini|cfg|txt|pkl|pickle|parquet|db|sqlite|toml)",
+                                v) and not v.startswith("/"):
+                    rel_files.add(v)
+        for v in sorted(rel_files):
+            if os.path.exists(os.path.join(where, v)):
+                continue
+            if not run_in and os.path.exists(os.path.join(os.getcwd(), v)):
+                notes.append(f"reads '{v}', which exists in {os.getcwd()} but not in its own folder: add --cwd . (or cwd = . in mydbg_app.ini)")
+            elif run_in is None and root and os.path.exists(os.path.join(root, v)):
+                notes.append(f"reads '{v}', found under {root}: add --cwd {root}")
+        if problems:
+            ok = False
+            for p in problems:
+                print(f"   [x] {name}: {p}")
+        for n in notes:
+            print(f"   [!] {name}: {n}")
+        if not problems and not notes and not quiet_ok:
+            print(f"   [ok] {name} ({os.path.relpath(f, root) if root else f})")
+    return ok
+
+
+def _write_reports_index(base, open_it=False):
+    """One index.html in the reports folder, linking every app's report and every session run."""
+    import csv as _csv
+    import html as _h
+
+    def rows_for(folder):
+        out = []
+        if not os.path.isdir(folder):
+            return out
+        for fn in sorted(os.listdir(folder)):
+            if not fn.endswith(".html") or fn == "index.html":
+                continue
+            name = fn[:-5]
+            idx = os.path.join(folder, name + "_calls", "index.csv")
+            calls = 0
+            if os.path.exists(idx):
+                with open(idx, newline="", encoding="utf-8") as f:
+                    calls = max(0, sum(1 for _ in _csv.reader(f)) - 1)
+            p = os.path.join(folder, fn)
+            out.append((name, os.path.relpath(p, base).replace(os.sep, "/"), calls,
+                        datetime.datetime.fromtimestamp(os.path.getmtime(p)).strftime("%Y-%m-%d %H:%M"),
+                        os.path.relpath(os.path.join(folder, name + "_calls"), base).replace(os.sep, "/")))
+        return out
+
+    def table(rows):
+        if not rows:
+            return "<p class=m>none</p>"
+        t = ["<table><tr><th>App</th><th>Calls saved</th><th>Recorded</th><th>Replay folder</th></tr>"]
+        for name, href, calls, when, calls_dir in rows:
+            t.append(f"<tr><td><a href='{_h.escape(href)}'>{_h.escape(name)}</a></td><td>{calls:,}</td>"
+                     f"<td>{when}</td><td><code>{_h.escape(calls_dir)}</code></td></tr>")
+        t.append("</table>")
+        return "".join(t)
+    parts = ["<h2>Latest run</h2>", table(rows_for(base))]
+    runs = os.path.join(base, "runs")
+    if os.path.isdir(runs):
+        for r in sorted(os.listdir(runs)):
+            if os.path.isdir(os.path.join(runs, r)):
+                parts += [f"<h2>Session: {_h.escape(r)}</h2>", table(rows_for(os.path.join(runs, r)))]
+    page = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>mydbg reports</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><style>
+body{{font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;margin:24px;color:#1d1d1f}}
+h1{{font-size:20px;margin:0 0 4px}} h2{{font-size:15px;margin:22px 0 6px}} .m{{color:#86868b}}
+table{{border-collapse:collapse}} th,td{{text-align:left;padding:5px 14px 5px 0;border-bottom:1px solid #e5e5ea}}
+th{{font-size:11px;letter-spacing:.06em;color:#86868b}} a{{color:#0b5cad;font-weight:600}}
+code{{font-size:12px;color:#555}}
+@media (prefers-color-scheme:dark){{body{{background:#1c1c1e;color:#f2f2f7}} a{{color:#64a8ff}}
+th,td{{border-color:#3a3a3c}} code{{color:#aaa}}}}
+</style></head><body><h1>mydbg reports</h1>
+<div class=m>{_h.escape(base)} · updated {datetime.datetime.now().strftime("%Y-%m-%d %H:%M")}</div>
+{''.join(parts)}
+<p class=m>Replay a call in Python: <code>from mydbg import load_call; c = load_call(N, folder="&lt;replay folder&gt;")</code>,
+or use the copy button next to any call in a report.</p></body></html>"""
+    path = os.path.join(base, "index.html")
+    os.makedirs(base, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)
+    print(f"[mydbg] all reports: {path}", flush=True)
+    if open_it:
+        _open_in_browser(path)
+    return path
+
+
+def _open_in_browser(target):
+    try:
+        import webbrowser
+        from pathlib import Path
+        url = target if target.startswith("http") else Path(target).resolve().as_uri()
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
 def _record_apps(a):
     """python mydbg.py record-apps CODE_DIR [options]: start every app under CODE_DIR, each one recorded.
     With --session NAME(s): run saved sessions instead of clicking (each in a fresh start of the apps)."""
+    a = list(a)
+    check_only = "--check-only" in a
+    a = [x for x in a if x != "--check-only"]
+    takes_value = {"--app-file", "--only", "--apps-file", "--out-dir", "--root", "--cwd", "--session", "--website",
+                   "--settings", "--max-calls", "--max-lines", "--rows", "--max-mb", "--skip", "--detail"}
+    given_apps, k = False, 0
+    while k < len(a):                                       # were apps given on the command line?
+        if a[k] in takes_value:
+            given_apps = given_apps or a[k] == "--apps-file"
+            k += 2
+            continue
+        if a[k].endswith(".py") or (not a[k].startswith("--") and os.path.isdir(a[k])):
+            given_apps = True
+        k += 1
+    settings = None
+    if "--settings" in a:
+        k = a.index("--settings")
+        settings = os.path.abspath(a[k + 1])
+        del a[k:k + 2]
+        if not os.path.isfile(settings):
+            sys.exit(f"[mydbg] settings file not found: {settings}")
+    elif not given_apps:
+        settings = _find_settings(os.getcwd())
+        if not settings:
+            sys.exit(f"[mydbg] which apps should I start? Either:\n"
+                     f"        - create a settings file once:   python mydbg_app.py init     (then just: python mydbg_app.py)\n"
+                     f"        - or name the app files:          python mydbg_app.py folder1/one.py folder2/two.py\n"
+                     f"        - or give the folder with them:   python mydbg_app.py <folder>")
+    if settings:
+        print(f"[mydbg] settings: {settings}", flush=True)
+        a = _settings_to_args(settings) + a
+    no_open, no_check, website = "--no-open" in a, "--no-check" in a, None
+    a = [x for x in a if x not in ("--no-open", "--no-check")]
+    if "--website" in a:
+        k = a.index("--website")
+        website = a[k + 1]
+        del a[k:k + 2]
     pass_opts, code_dir, app_file, only, out_dir, root = [], None, None, None, None, None
     cwd = None                                              # None: each app runs in its own folder
     app_files = []                                          # .py files given directly
@@ -2039,24 +2404,7 @@ def _record_apps(a):
         for f in app_files:
             apps.append((_app_name(f, code_dir, [n for n, _ in apps]), f))
     else:                                                   # find the app file in each folder, any depth
-        names = [n.strip() for n in app_file.split(",")] if app_file else None
-        folders = []
-        for d, subdirs, _ in os.walk(code_dir):
-            subdirs[:] = sorted(x for x in subdirs if not x.startswith((".", "__")) and x not in _SKIP_DIRS)
-            folders.append(d)
-        for d in folders:
-            rel = os.path.relpath(d, code_dir).replace(os.sep, "/")
-            if only and os.path.basename(d) not in only and rel not in only:
-                continue
-            if names:
-                hit = next((os.path.join(d, n) for n in names if os.path.isfile(os.path.join(d, n))), None)
-                picks = [hit] if hit else []
-            else:
-                picks = _find_app_files(d)
-            if len(picks) == 1:
-                apps.append((_app_name(picks[0], code_dir, [n for n, _ in apps]), picks[0]))
-            elif len(picks) > 1:
-                unsure.append((d, picks))
+        apps, unsure = _discover_apps(code_dir, only, app_file)
     for d, picks in unsure:
         print(f"[mydbg] {d} has several files that start a web app: "
               f"{', '.join(os.path.basename(p) for p in picks)}; none of them was started.\n"
@@ -2068,6 +2416,21 @@ def _record_apps(a):
                  f"        mydbg_app looks for a .py file that creates a Flask app and runs it (app.run(...)).\n"
                  f"        Or list the app files directly:  python mydbg_app.py folder1/one.py folder2/other.py ...")
     print("[mydbg] apps: " + ", ".join(f"{n} ({os.path.relpath(f, code_dir)})" for n, f in apps), flush=True)
+    if not no_check:
+        fine = _check_apps(apps, cwd, root or code_dir)
+        if check_only:
+            print("[mydbg] check-up done" + ("" if fine else ": fix the [x] lines above before starting"))
+            return
+        if not fine:
+            if sys.stdin.isatty() and input("[mydbg] some checks failed (see [x] above). Start anyway? [y/N] "
+                                            ).strip().lower() == "y":
+                pass
+            else:
+                sys.exit("[mydbg] not started: fix the [x] lines above (or add --no-check to start anyway)")
+    elif check_only:
+        return
+    if website is None:
+        website = apps[0][0] if app_files else _guess_website(apps)   # first listed app, or the likely website
     project = os.path.dirname(code_dir)
     out_dir = os.path.abspath(os.path.expanduser(out_dir or os.environ.get("MYDBG_OUT_DIR")
                                                  or os.path.join(os.getcwd(), "mydbg_traces")))
@@ -2080,20 +2443,23 @@ def _record_apps(a):
         sys.exit(f"[mydbg] --cwd folder not found: {cwd}")
     pass_opts = pass_opts + (["--cwd-for-apps", cwd] if cwd else [])
     if not sessions:
-        return _run_apps_once(apps, pass_opts, root or code_dir, out_dir, None)
-    for k, (name, path) in enumerate(sessions, 1):
-        print(f"\n[mydbg] === session {k}/{len(sessions)}: {name} ===", flush=True)
-        if _run_apps_once(apps, pass_opts, root or code_dir, os.path.join(out_dir, "runs", name), path) == "stop":
-            break
+        _run_apps_once(apps, pass_opts, root or code_dir, out_dir, None, website=website, open_web=not no_open)
+    else:
+        for k, (name, path) in enumerate(sessions, 1):
+            print(f"\n[mydbg] === session {k}/{len(sessions)}: {name} ===", flush=True)
+            if _run_apps_once(apps, pass_opts, root or code_dir, os.path.join(out_dir, "runs", name),
+                              path) == "stop":
+                break
+    _write_reports_index(out_dir, open_it=not no_open)
 
 
-def _run_apps_once(apps, pass_opts, root, out_dir, session):
+def _run_apps_once(apps, pass_opts, root, out_dir, session, website=None, open_web=False):
     """Start the apps (each recorded), then either wait for Ctrl+C or run one session script; stop them and
     write one report per app into out_dir."""
     import signal
     import subprocess
     os.makedirs(out_dir, exist_ok=True)
-    procs, ready, hints = [], set(), {}
+    procs, ready, hints, urls = [], set(), {}, {}
     env = dict(os.environ, PYTHONUNBUFFERED="1", MYDBG_NO_ASK="1", MYDBG_WEB="1",
                FOR_DISABLE_CONSOLE_CTRL_HANDLER="1")       # see the note at the top of this file
     import tempfile
@@ -2116,6 +2482,9 @@ def _run_apps_once(apps, pass_opts, root, out_dir, session):
             for line in p.stdout:
                 if "Running on http" in line:
                     ready.add(name)
+                    m = re.search(r"Running on (http://\S+)", line)
+                    if m and name not in urls:
+                        urls[name] = m.group(1).rstrip("/")
                 sys.stdout.write(f"[{name}] {line}")
                 if "FileNotFoundError" in line and "'/" not in line and not hints.get("cwd") and not run_in:
                     hints["cwd"] = True                 # a relative path: the app may expect another folder
@@ -2144,9 +2513,19 @@ def _run_apps_once(apps, pass_opts, root, out_dir, session):
             print(f"[mydbg] session finished ({'ok' if r.returncode == 0 else 'exit code %d' % r.returncode})",
                   flush=True)
         else:
-            print(f"[mydbg] use the website as usual; press Ctrl+C here when done to write the reports "
-                  f"to {out_dir}", flush=True)
+            t0, announced = time.time(), False
             while any(p.poll() is None for _, p in procs):
+                if not announced and (len(ready) == len(procs) or time.time() - t0 > 90):
+                    announced = True
+                    print("\n[mydbg] ready:", flush=True)
+                    for n, _ in procs:
+                        print(f"   {n:<18} {urls.get(n, '(no address yet - see its messages above)')}", flush=True)
+                    if website and website in urls:
+                        print(f"[mydbg] opening the website: {urls[website]}", flush=True)
+                        if open_web:
+                            _open_in_browser(urls[website])
+                    print(f"[mydbg] use the website as usual; press Ctrl+C here when done to write the reports "
+                          f"to {out_dir}\n", flush=True)
                 time.sleep(0.5)
     except KeyboardInterrupt:
         interrupted = True
@@ -2245,6 +2624,10 @@ def _main():
         return _record_apps(a[1:])
     if a and a[0] == "make-script":
         return _make_session_script(a[1:])
+    if a and a[0] == "init":
+        return _init_settings(a[1:])
+    if a and a[0] == "check":
+        return _record_apps(a[1:] + ["--check-only"])
     if a and a[0] == "sessions":
         return _print_sessions(_sessions_home(os.path.abspath(a[1] if len(a) > 1 else ".")))
     if len(a) < 2 or a[0] not in ("step", "record"):
