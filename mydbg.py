@@ -32,7 +32,13 @@ mydbg.py - validate a Python project you did not write line by line (for example
 
    Web apps (e.g. several Flask apps in code/<app>/app.py): start them all, each recorded,
       python mydbg.py record-apps code            (Ctrl+C when done -> mydbg_traces/<app>.html)
-      options: --only a,b   --app-file app.py   --out-dir DIR   and the recording options above
+      options: --only a,b   --app-file app.py   --out-dir DIR   --root DIR (default: the code folder)
+               --session NAME (run saved session(s) instead of clicking: NAME, a,b, all, or no
+               name to choose from the list); reports go to mydbg_traces/runs/NAME/
+               and the recording options above
+      Save the clicks of a recorded session, by name, as a script that repeats them without a browser:
+      python mydbg.py make-script mydbg_traces --name NAME   -> mydbg_sessions/NAME/ (all browser requests)
+      python mydbg.py sessions [project folder]                                 list saved sessions
 
 3) REPLAY a saved call (in Python / Jupyter / Spyder):
       from mydbg import load_call, list_calls
@@ -1497,11 +1503,380 @@ def _no_reloader():
     ws.run_simple = run_simple
 
 
+_SKIP_PATHS = ("/static/", "/favicon.ico", "/__debugger__", "/_dash-component", "/_reload-hash")
+
+
+def _log_requests(data_dir, max_bytes):
+    """While recording a Flask app: save every request the browser sends (method, path, query, body incl.
+    uploaded files) in order to <data_dir>/requests/, for `make-script`."""
+    try:
+        import flask
+    except Exception:
+        return
+    import io
+    import json
+    req_dir = os.path.join(data_dir, "requests")
+    os.makedirs(req_dir, exist_ok=True)
+    for fn in os.listdir(req_dir):
+        os.remove(os.path.join(req_dir, fn))
+    lock, counter = threading.Lock(), itertools.count(1)
+    orig = flask.Flask.wsgi_app
+    if getattr(orig, "_mydbg", False):
+        return
+
+    def wsgi_app(self, environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        if path.startswith(_SKIP_PATHS):
+            return orig(self, environ, start_response)
+        try:
+            n = int(environ.get("CONTENT_LENGTH") or 0)
+            body = environ["wsgi.input"].read(n) if n > 0 else b""
+            environ["wsgi.input"] = io.BytesIO(body)
+            with lock:
+                k = next(counter)
+            meta = {"n": k, "time": time.time(), "method": environ.get("REQUEST_METHOD", "GET"),
+                    "host": environ.get("HTTP_HOST", ""), "path": path,
+                    "query": environ.get("QUERY_STRING", ""), "content_type": environ.get("CONTENT_TYPE", ""),
+                    "user_agent": environ.get("HTTP_USER_AGENT", ""),
+                    "body_file": None, "body_skipped": None, "status": None}
+            if body and len(body) <= max_bytes:
+                meta["body_file"] = f"{k:04d}.body"
+                with open(os.path.join(req_dir, meta["body_file"]), "wb") as f:
+                    f.write(body)
+            elif body:
+                meta["body_skipped"] = f"{len(body) / 1e6:.0f} MB > --max-mb"
+
+            def sr(status, headers, *exc):
+                meta["status"] = status
+                try:
+                    with open(os.path.join(req_dir, f"{k:04d}.json"), "w", encoding="utf-8") as f:
+                        json.dump(meta, f, indent=1)
+                except Exception:
+                    pass
+                return start_response(status, headers, *exc)
+            return orig(self, environ, sr)
+        except Exception:
+            return orig(self, environ, start_response)
+    wsgi_app._mydbg = True
+    flask.Flask.wsgi_app = wsgi_app
+
+
+_PY_CLIENTS = ("python-requests", "python-urllib", "python-httpx", "aiohttp", "urllib3", "httpx")
+
+
+def _from_python(user_agent):
+    """True for a request sent by Python code (one app calling another), not by the browser."""
+    ua = (user_agent or "").lower()
+    return any(c in ua for c in _PY_CLIENTS)
+
+
+def _make_session_script(a):
+    """python mydbg.py make-script mydbg_traces --name NAME: turn every request the browser sent to the apps
+    (in time order; requests between the apps left out) into an editable Python script (standard library
+    only) that repeats the session without a browser. A single <app>_calls folder also works."""
+    import json
+    from email.parser import BytesParser
+    from urllib.parse import parse_qsl
+    if not a:
+        sys.exit("[mydbg] usage: python mydbg_app.py make-script mydbg_traces --name NAME")
+    calls_dir = os.path.abspath(a[0])
+    name = a[a.index("--name") + 1] if "--name" in a else None
+    if "--out" in a:
+        out = os.path.abspath(a[a.index("--out") + 1])
+        name = name or os.path.basename(out)
+    else:
+        traces = calls_dir if not os.path.isdir(os.path.join(calls_dir, "requests")) else os.path.dirname(calls_dir)
+        home = _sessions_home(os.path.dirname(traces))                       # <project>/mydbg_sessions
+        if not name:
+            default = "session_" + datetime.datetime.now().strftime("%Y%m%d_%H%M")
+            if sys.stdin.isatty():
+                name = input(f"[mydbg] name for this session (e.g. downside_mortgages) [{default}]: ").strip()
+            name = name or default
+        name = "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
+        out = os.path.join(home, name)
+        if os.path.exists(os.path.join(out, "session.py")) and "--force" not in a:
+            if not (sys.stdin.isatty() and input(f"[mydbg] session '{name}' exists; replace it? [y/N] ")
+                    .strip().lower() == "y"):
+                sys.exit(f"[mydbg] kept the existing '{name}'; choose another --name (or add --force)")
+    if os.path.isdir(os.path.join(calls_dir, "requests")):                 # one app's _calls folder
+        sources = [(os.path.basename(calls_dir)[:-6] if calls_dir.endswith("_calls")
+                    else os.path.basename(calls_dir), os.path.join(calls_dir, "requests"))]
+    else:                                                                    # the traces folder: all apps
+        sources = [(d[:-6], os.path.join(calls_dir, d, "requests")) for d in sorted(os.listdir(calls_dir))
+                   if d.endswith("_calls") and os.path.isdir(os.path.join(calls_dir, d, "requests"))]
+    if not sources:
+        sys.exit(f"[mydbg] no recorded requests in {calls_dir} (record the apps with this version of mydbg)")
+    keep_all = "--keep-app-calls" in a
+    metas, skipped = [], 0
+    for app_name, req_dir in sources:
+        for fn in sorted(os.listdir(req_dir)):
+            if fn.endswith(".json"):
+                with open(os.path.join(req_dir, fn), encoding="utf-8") as f:
+                    m = json.load(f)
+                m["app"], m["req_dir"] = app_name, req_dir
+                if not keep_all and _from_python(m.get("user_agent", "")):
+                    skipped += 1                       # one app calling another: happens by itself on replay
+                    continue
+                metas.append(m)
+    metas.sort(key=lambda m: m["time"])
+    if not metas:
+        sys.exit("[mydbg] no requests from the browser were recorded")
+    files_dir = os.path.join(out, "files")
+    os.makedirs(files_dir, exist_ok=True)
+
+    def body_of(m):
+        if not m.get("body_file"):
+            return b""
+        with open(os.path.join(m["req_dir"], m["body_file"]), "rb") as f:
+            return f.read()
+
+    def pairs_lit(q):
+        return repr(dict(q) if len(dict(q)) == len(q) else q)
+
+    bases = {}
+    for m in metas:                                       # where each app runs, e.g. http://127.0.0.1:5301
+        bases.setdefault(m["app"], "http://" + (m.get("host") or "127.0.0.1:5000"))
+    steps = []
+    for i, m in enumerate(metas, 1):
+        method, path, ct = m["method"], m["path"], (m.get("content_type") or "")
+        args = [repr(path)]
+        note = ""
+        if m.get("query"):
+            args.append("params=" + pairs_lit(parse_qsl(m["query"], keep_blank_values=True)))
+        body = body_of(m)
+        if m.get("body_skipped"):
+            note = f"  # NOTE: body not saved ({m['body_skipped']}) - fill it in"
+        elif body and "json" in ct:
+            try:
+                args.append("json_body=" + repr(json.loads(body)))
+            except ValueError:
+                args.append(f"raw={body!r}, content_type={ct!r}")
+        elif body and "x-www-form-urlencoded" in ct:
+            args.append("form=" + pairs_lit(parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)))
+        elif body and "multipart/form-data" in ct:
+            msg = BytesParser().parsebytes(b"Content-Type: " + ct.encode() + b"\r\n\r\n" + body)
+            form, files = [], {}
+            for part in (msg.get_payload() if msg.is_multipart() else []):
+                field = part.get_param("name", header="content-disposition")
+                fname = part.get_filename()
+                data = part.get_payload(decode=True) or b""
+                if fname is not None:
+                    if not fname and not data:
+                        continue                                    # empty file input
+                    saved = f"{i:02d}_{os.path.basename(fname) or field}"
+                    with open(os.path.join(files_dir, saved), "wb") as f:
+                        f.write(data)
+                    files[field] = "files/" + saved
+                    note += f"  # uploads {fname}"
+                else:
+                    form.append((field, data.decode("utf-8", "replace")))
+            if form:
+                args.append("form=" + pairs_lit(form))
+            if files:
+                args.append("files=" + repr(files))
+        elif body:
+            saved = f"{i:02d}_body.bin"
+            with open(os.path.join(files_dir, saved), "wb") as f:
+                f.write(body)
+            args.append(f"raw_file={'files/' + saved!r}, content_type={ct!r}")
+        status = (m.get("status") or "").split(" ")[0]
+        if len(bases) > 1:
+            args.append(f"app={m['app']!r}")
+        where = f" to {m['app']}" if len(bases) > 1 else ""
+        steps.append(f"    # step {i}: {method} {path}{where}   (browser got {status or '?'}){note}\n"
+                     f"    send({method!r}, {', '.join(args)})\n")
+    base = bases[metas[0]["app"]]
+    script = (_SESSION_TEMPLATE
+              .replace("@@N@@", str(len(steps)))
+              .replace("@@WHEN@@", datetime.datetime.fromtimestamp(metas[0]["time"]).strftime("%Y-%m-%d %H:%M"))
+              .replace("@@APP@@", ", ".join(bases))
+              .replace("@@BASES@@", "{" + ", ".join(f"{k!r}: {v!r}" for k, v in bases.items()) + "}")
+              .replace("@@BASE@@", base)
+              .replace("@@NAME@@", name)
+              .replace("@@STEPS@@", "\n".join(steps).rstrip("\n")))
+    path = os.path.join(out, "session.py")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(script)
+    print(f"[mydbg] saved session '{name}': {path}  ({len(steps)} steps sent by the browser to "
+          f"{', '.join(bases)}; uploaded files in {files_dir})")
+    if skipped:
+        print(f"[mydbg] left out {skipped} request(s) your apps sent to each other (they happen by themselves)")
+    print(f"[mydbg] run it, traced, no browser:  python mydbg_app.py <code folder> --session {name}")
+    print(f"[mydbg] or while the apps run:       python {path}")
+
+
+_SESSION_TEMPLATE = '''"""
+Session "@@NAME@@": repeats a website session without the browser.
+@@N@@ steps the browser sent (to @@APP@@), recorded @@WHEN@@ by mydbg_app.
+
+How to use
+  a) traced, no browser (starts the apps, runs this, stops them):
+         python mydbg_app.py <code folder> --session @@NAME@@
+  b) with the apps already running (e.g. in Spyder):
+         python session.py
+  Every response is saved in responses/ (pages, JSON, downloads).
+
+Edit freely: change the options in a step (form=..., json_body=..., params=...), point files=... at
+other files, delete steps, or copy a step to run it again. Standard library only.
+"""
+import http.cookiejar
+import json as _json
+import mimetypes
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+BASES = @@BASES@@     # where each app runs; change if one runs elsewhere
+BASE = "@@BASE@@"            # default: the app the session starts with
+STOP_ON_ERROR = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):      # the browser's follow-up request is its own step below
+        return None
+
+
+_opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), _NoRedirect)
+_step = [0]
+
+
+def send(method, path, params=None, form=None, json_body=None, files=None, raw=None, raw_file=None,
+         content_type=None, app=None):
+    """One request, as the browser sent it (to `app`, default the first). Cookies carry over between steps."""
+    _step[0] += 1
+    url = BASES.get(app, BASE) + path + ("?" + urllib.parse.urlencode(params, doseq=True) if params else "")
+    data, headers = None, {}
+    pairs = list(form.items()) if isinstance(form, dict) else list(form or [])
+    if files:
+        boundary = "----replay" + uuid.uuid4().hex
+        chunks = []
+        for k, v in pairs:
+            chunks.append(f'--{boundary}\\r\\nContent-Disposition: form-data; name="{k}"\\r\\n\\r\\n{v}\\r\\n'.encode())
+        for k, rel in files.items():
+            p = rel if os.path.isabs(rel) else os.path.join(HERE, rel)
+            base = os.path.basename(p)
+            name = base.split("_", 1)[1] if base[:2].isdigit() and "_" in base else base
+            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            with open(p, "rb") as f:
+                content = f.read()
+            chunks.append(f'--{boundary}\\r\\nContent-Disposition: form-data; name="{k}"; filename="{name}"\\r\\n'
+                          f"Content-Type: {ctype}\\r\\n\\r\\n".encode() + content + b"\\r\\n")
+        chunks.append(f"--{boundary}--\\r\\n".encode())
+        data, headers["Content-Type"] = b"".join(chunks), "multipart/form-data; boundary=" + boundary
+    elif json_body is not None:
+        data, headers["Content-Type"] = _json.dumps(json_body).encode(), "application/json"
+    elif pairs:
+        data = urllib.parse.urlencode(pairs).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    elif raw_file is not None:
+        with open(os.path.join(HERE, raw_file), "rb") as f:
+            data = f.read()
+    elif raw is not None:
+        data = raw
+    if content_type and data is not None and not files:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        resp = _opener.open(req)
+        status, body, ctype = resp.status, resp.read(), resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        status, body, ctype = e.code, e.read(), e.headers.get("Content-Type", "")
+    except urllib.error.URLError as e:
+        sys.exit(f"step {_step[0]}: {method} {path}: cannot connect to {BASES.get(app, BASE)} ({e.reason}). "
+                 f"Are the apps running?")
+    ext = ".json" if "json" in ctype else ".html" if "html" in ctype else ".txt" if "text" in ctype else ".bin"
+    os.makedirs(os.path.join(HERE, "responses"), exist_ok=True)
+    label = path.strip("/").replace("/", "_") or "home"
+    out = os.path.join(HERE, "responses", f"{_step[0]:02d}_{method}_{label}{ext}")
+    with open(out, "wb") as f:
+        f.write(body)
+    preview = body[:70].decode("utf-8", "replace").replace("\\n", " ") if ext != ".bin" else f"{len(body):,} bytes"
+    print(f"step {_step[0]:>2}: {method:<4} {path:<28} -> {status}  {preview}")
+    if status >= 400 and STOP_ON_ERROR:
+        sys.exit(f"stopped: step {_step[0]} failed with {status} (see {out}); set STOP_ON_ERROR = False to go on")
+    return body
+
+
+def main():
+@@STEPS@@
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def _sessions_home(near):
+    """Where named sessions live: <project>/mydbg_sessions (next to mydbg_traces and code)."""
+    return os.path.join(near, "mydbg_sessions")
+
+
+def _list_sessions(home):
+    """[(name, session.py path, steps, recorded)] for every saved session."""
+    import re
+    out = []
+    if os.path.isdir(home):
+        for n in sorted(os.listdir(home)):
+            f = os.path.join(home, n, "session.py")
+            if os.path.isfile(f):
+                with open(f, encoding="utf-8") as fh:
+                    head = fh.read(600)
+                m = re.search(r"(\d+) steps .*?recorded (\S+ \S+)", head, re.S)
+                out.append((n, f, m.group(1) if m else "?", m.group(2) if m else "?"))
+    return out
+
+
+def _print_sessions(home):
+    found = _list_sessions(home)
+    if not found:
+        print(f"[mydbg] no saved sessions in {home}\n"
+              f"        make one: python mydbg_app.py make-script mydbg_traces --name NAME")
+        return found
+    print(f"[mydbg] saved sessions in {home}:")
+    for k, (n, f, steps, when) in enumerate(found, 1):
+        print(f"   {k:>2}. {n:<28} {steps:>3} steps   recorded {when}")
+    return found
+
+
+def _resolve_sessions(spec, home):
+    """--session value -> [(name, path)]. Accepts names, paths, 'a,b', 'all', or '?' / '' to choose."""
+    if spec in (None, "", "?"):
+        found = _print_sessions(home)
+        if not found:
+            sys.exit(1)
+        if not sys.stdin.isatty():
+            sys.exit("[mydbg] choose with --session NAME (or several: --session a,b, or --session all)")
+        ans = input("        which one(s)? number(s) or name(s), e.g. 1 or 1,3 or all: ").strip()
+        spec = ans or "1"
+        names = []
+        for part in [p.strip() for p in spec.split(",") if p.strip()]:
+            names.append(found[int(part) - 1][0] if part.isdigit() and 0 < int(part) <= len(found) else part)
+        spec = ",".join(names)
+    if spec == "all":
+        found = _list_sessions(home)
+        if not found:
+            sys.exit(f"[mydbg] no saved sessions in {home}")
+        return [(n, f) for n, f, _, _ in found]
+    out = []
+    for part in [p.strip() for p in spec.split(",") if p.strip()]:
+        cand = [part, os.path.join(part, "session.py"), os.path.join(home, part, "session.py")]
+        path = next((os.path.abspath(c) for c in cand if os.path.isfile(c)), None)
+        if path is None:
+            _print_sessions(home)
+            sys.exit(f"[mydbg] no session called '{part}'")
+        name = os.path.basename(os.path.dirname(path)) if os.path.basename(path) == "session.py" \
+            else os.path.splitext(os.path.basename(path))[0]
+        out.append((name, path))
+    return out
+
+
 def _record_apps(a):
-    """python mydbg.py record-apps CODE_DIR [options]: start every app under CODE_DIR, each one recorded."""
-    import signal
-    import subprocess
-    pass_opts, code_dir, app_file, only, out_dir = [], None, "app.py", None, None
+    """python mydbg.py record-apps CODE_DIR [options]: start every app under CODE_DIR, each one recorded.
+    With --session NAME(s): run saved sessions instead of clicking (each in a fresh start of the apps)."""
+    pass_opts, code_dir, app_file, only, out_dir, root = [], None, "app.py", None, None, None
+    session_spec = False
     with_value = {"--max-calls", "--max-lines", "--rows", "--max-mb", "--skip", "--detail"}
     i = 0
     while i < len(a):
@@ -1512,6 +1887,13 @@ def _record_apps(a):
             only = [p.strip() for p in a[i + 1].split(",") if p.strip()]; i += 2
         elif x == "--out-dir":
             out_dir = a[i + 1]; i += 2
+        elif x == "--root":
+            root = os.path.abspath(a[i + 1]); i += 2
+        elif x == "--session":
+            if i + 1 < len(a) and not a[i + 1].startswith("--") and (code_dir is not None or i + 2 < len(a)):
+                session_spec = a[i + 1]; i += 2
+            else:
+                session_spec = ""; i += 1              # no name given: choose from the list
         elif x in with_value:
             pass_opts += [x, a[i + 1]]; i += 2
         elif x in ("--all", "--calls-only"):
@@ -1521,7 +1903,7 @@ def _record_apps(a):
         else:
             sys.exit(f"[mydbg] unexpected argument: {x}")
     if not code_dir or not os.path.isdir(code_dir):
-        sys.exit("[mydbg] usage: python mydbg.py record-apps CODE_FOLDER [--only a,b] [--app-file app.py] "
+        sys.exit("[mydbg] usage: python mydbg_app.py CODE_FOLDER [--session NAME] [--only a,b] [--app-file app.py] "
                  "[--out-dir DIR] [--all | --calls-only | --detail A,B]")
     apps = []
     for d in [code_dir] + sorted(os.path.join(code_dir, n) for n in os.listdir(code_dir)):
@@ -1530,17 +1912,31 @@ def _record_apps(a):
             apps.append((os.path.basename(d), f))
     if not apps:
         sys.exit(f"[mydbg] no {app_file} found in {code_dir} or its subfolders")
+    project = os.path.dirname(code_dir)
+    sessions = None if session_spec is False else _resolve_sessions(session_spec, _sessions_home(project))
     if not any(o in pass_opts for o in ("--all", "--calls-only", "--detail")):
         calls_only, detail = _ask_how_much()
         pass_opts += ["--calls-only"] if calls_only else (["--detail", detail] if detail else ["--all"])
-    out_dir = os.path.abspath(out_dir or os.path.join(os.path.dirname(code_dir), "mydbg_traces"))
-    os.makedirs(out_dir, exist_ok=True)
+    out_dir = os.path.abspath(out_dir or os.path.join(project, "mydbg_traces"))
+    if not sessions:
+        return _run_apps_once(apps, pass_opts, root or code_dir, out_dir, None)
+    for k, (name, path) in enumerate(sessions, 1):
+        print(f"\n[mydbg] === session {k}/{len(sessions)}: {name} ===", flush=True)
+        if _run_apps_once(apps, pass_opts, root or code_dir, os.path.join(out_dir, "runs", name), path) == "stop":
+            break
 
-    procs = []
-    env = dict(os.environ, PYTHONUNBUFFERED="1", MYDBG_NO_ASK="1")
+
+def _run_apps_once(apps, pass_opts, root, out_dir, session):
+    """Start the apps (each recorded), then either wait for Ctrl+C or run one session script; stop them and
+    write one report per app into out_dir."""
+    import signal
+    import subprocess
+    os.makedirs(out_dir, exist_ok=True)
+    procs, ready = [], set()
+    env = dict(os.environ, PYTHONUNBUFFERED="1", MYDBG_NO_ASK="1", MYDBG_WEB="1")
     win = os.name == "nt"
     for name, f in apps:
-        cmd = [sys.executable, _THIS, "record", *pass_opts, "--root", code_dir,
+        cmd = [sys.executable, _THIS, "record", *pass_opts, "--root", root,
                "--out", os.path.join(out_dir, name + ".html"), f]
         p = subprocess.Popen(cmd, cwd=os.path.dirname(f), env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -1549,19 +1945,39 @@ def _record_apps(a):
 
         def pump(name=name, p=p):
             for line in p.stdout:
+                if "Running on http" in line:
+                    ready.add(name)
                 sys.stdout.write(f"[{name}] {line}")
                 sys.stdout.flush()
         threading.Thread(target=pump, daemon=True).start()
-    print(f"[mydbg] started {len(procs)} app(s), each recorded: {', '.join(n for n, _ in procs)}\n"
-          f"[mydbg] use the website as usual; press Ctrl+C here when done to write the reports "
-          f"to {out_dir}", flush=True)
+    print(f"[mydbg] started {len(procs)} app(s), each recorded: {', '.join(n for n, _ in procs)}", flush=True)
+    interrupted = False
     try:
-        while any(p.poll() is None for _, p in procs):
-            time.sleep(0.5)
+        if session:
+            t0 = time.time()
+            while len(ready) < len(procs) and time.time() - t0 < 180:
+                if all(p.poll() is not None for _, p in procs):
+                    break
+                time.sleep(0.5)
+            missing = [n for n, _ in procs if n not in ready]
+            if missing:
+                print(f"[mydbg] note: no 'Running on' line yet from {', '.join(missing)}; running the session anyway",
+                      flush=True)
+            time.sleep(1.0)
+            print(f"[mydbg] running the session: {session}", flush=True)
+            r = subprocess.run([sys.executable, session], cwd=os.path.dirname(session))
+            print(f"[mydbg] session finished ({'ok' if r.returncode == 0 else 'exit code %d' % r.returncode})",
+                  flush=True)
+        else:
+            print(f"[mydbg] use the website as usual; press Ctrl+C here when done to write the reports "
+                  f"to {out_dir}", flush=True)
+            while any(p.poll() is None for _, p in procs):
+                time.sleep(0.5)
     except KeyboardInterrupt:
-        pass
+        interrupted = True
     print("\n[mydbg] stopping the apps and writing the reports...", flush=True)
-    time.sleep(1.5)                            # Ctrl+C in a terminal already reached the apps
+    if interrupted:
+        time.sleep(1.5)                        # Ctrl+C in a terminal already reached the apps
     for _, p in procs:
         if p.poll() is None:
             try:
@@ -1581,6 +1997,7 @@ def _record_apps(a):
         html_path = os.path.join(out_dir, name + ".html")
         state = "" if os.path.exists(html_path) else "   (missing)"
         print(f"   {html_path}{state}", flush=True)
+    return "stop" if interrupted else "ok"
 
 
 def _ctrl_c_on():
@@ -1599,6 +2016,10 @@ def _main():
     a = sys.argv[1:]
     if a and a[0] == "record-apps":
         return _record_apps(a[1:])
+    if a and a[0] == "make-script":
+        return _make_session_script(a[1:])
+    if a and a[0] == "sessions":
+        return _print_sessions(_sessions_home(os.path.abspath(a[1] if len(a) > 1 else ".")))
     if len(a) < 2 or a[0] not in ("step", "record"):
         print(__doc__); sys.exit(1)
     mode = a.pop(0)
@@ -1702,6 +2123,8 @@ def _main():
     t0, crash = time.perf_counter(), None
     rec.t_start = rec.last_progress = t0
     _no_reloader()
+    if os.environ.get("MYDBG_WEB") or (script and "flask" in open(script, encoding="utf-8", errors="ignore").read().lower()):
+        _log_requests(data_dir, rec.max_bytes)
     threading.settrace(rec.global_trace)       # also record work done in threads (e.g. web requests)
     sys.settrace(rec.global_trace)
     try:
@@ -1716,9 +2139,10 @@ def _main():
     finally:
         sys.settrace(None)
         threading.settrace(None)
+        old_sigint = None
         try:                                   # a second Ctrl+C must not interrupt writing the report
             import signal
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
         except (ValueError, OSError):
             pass
         if sys.stderr.isatty():
@@ -1729,6 +2153,11 @@ def _main():
         print(f"[mydbg] report: {os.path.abspath(opts['--out'])}\n"
               f"[mydbg] {len(rec.index)} calls saved in {os.path.abspath(data_dir)} "
               f"({rec.bytes_written / 1e6:,.0f} MB)", file=sys.stderr)
+        if old_sigint is not None:             # Ctrl+C works again (e.g. in a Spyder console)
+            try:
+                signal.signal(signal.SIGINT, old_sigint)
+            except (ValueError, OSError):
+                pass
 
 
 if __name__ == "__main__":

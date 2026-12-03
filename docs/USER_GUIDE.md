@@ -208,6 +208,11 @@ load_call(8, folder="mydbg_traces/b_model_calls").rerun(lgd=0.6)   # or any mode
 If the route calls another app over HTTP (for example the data app), that app must be running for the
 route replay; replaying the model calls inside it needs no app at all.
 
+**Repeat a whole session without the browser** (logins, file uploads, options, Run, downloads):
+`python mydbg_app.py make-script mydbg_traces --name NAME` saves every request the browser sent (to any app, in order) as an editable session
+in `mydbg_sessions/NAME/`; `python mydbg_app.py code --session NAME` (or `--session` to pick from the list,
+`--session a,b`, `--session all`) starts the apps, runs it and writes the traces to `mydbg_traces/runs/NAME/`. Details in [README_mydbg_app.md](../README_mydbg_app.md).
+
 ## Replay saved calls
 
 Every call recorded in full can be loaded in Python, Jupyter or Spyder with its real input objects and
