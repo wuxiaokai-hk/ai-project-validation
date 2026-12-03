@@ -284,3 +284,93 @@ def test_web_route_replays_with_the_recorded_request(tmp_path, monkeypatch):
     assert c.meta["web_request"]["path"] == "/run"
     assert c.check()                                        # same request, same response
     assert c.rerun(_request={"lgd": "0.25"}).get_json() == {"el": 5.0}
+
+
+UPLOADAPP = '''
+import io
+from flask import Flask, request, session
+
+app = Flask(__name__)
+app.secret_key = "dev"
+
+@app.route("/login", methods=["POST"])
+def login():
+    session["user"] = request.form["user"]
+    return "ok"
+
+@app.route("/upload", methods=["POST"])
+def upload():
+    data = request.files["book"].read()
+    return f"{session['user']} uploaded {len(data.splitlines())} lines, segment {request.form['segment']}"
+
+if __name__ == "__main__":
+    c = app.test_client()                 # the browser: log in, upload a file with a form field
+    c.post("/login", data={"user": "ana"})
+    c.post("/upload", data={"segment": "mortgages", "book": (io.BytesIO(b"a,b\\n1,2\\n"), "loans.csv")})
+'''
+
+
+def test_make_script_turns_clicks_into_a_replay_script(tmp_path):
+    __import__("pytest").importorskip("flask")
+    (tmp_path / "upapp.py").write_text(UPLOADAPP)
+    r = subprocess.run([sys.executable, MYDBG, "record", "--calls-only", "upapp.py"], cwd=tmp_path,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    r = subprocess.run([sys.executable, MYDBG, "make-script", "trace_calls", "--out", "session"], cwd=tmp_path,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    script = (tmp_path / "session" / "session.py").read_text()
+    assert "send('POST', '/login', form={'user': 'ana'})" in script
+    assert "form={'segment': 'mortgages'}, files={'book': 'files/02_loans.csv'}" in script
+    assert (tmp_path / "session" / "files" / "02_loans.csv").read_bytes() == b"a,b\n1,2\n"
+    compile(script, "session.py", "exec")             # valid Python
+
+
+def test_named_sessions_are_saved_listed_and_found(tmp_path):
+    __import__("pytest").importorskip("flask")
+    proj = tmp_path / "proj"
+    (proj / "mydbg_traces").mkdir(parents=True)
+    (proj / "upapp.py").write_text(UPLOADAPP)
+    r = subprocess.run([sys.executable, MYDBG, "record", "--calls-only", "--out", "mydbg_traces/web.html", "upapp.py"],
+                       cwd=proj, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    for name in ("baseline", "downside"):
+        r = subprocess.run([sys.executable, MYDBG, "make-script", "mydbg_traces", "--name", name],
+                           cwd=proj, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert f'Session "{name}"' in (proj / "mydbg_sessions" / name / "session.py").read_text()
+    r = subprocess.run([sys.executable, MYDBG, "sessions", str(proj)], capture_output=True, text=True)
+    assert "baseline" in r.stdout and "downside" in r.stdout
+    r = subprocess.run([sys.executable, MYDBG, "make-script", "mydbg_traces", "--name", "baseline"],
+                       cwd=proj, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert r.returncode != 0 and "existing" in (r.stdout + r.stderr)      # not silently overwritten
+
+
+def test_make_script_merges_browser_requests_from_all_apps(tmp_path):
+    import json
+    traces = tmp_path / "proj" / "mydbg_traces"
+    reqs = [  # (app, time, method, path, user agent, form body)
+        ("a_front", 1.0, "POST", "/login", "Mozilla/5.0", b"user=ana"),
+        ("b_model", 2.0, "GET", "/scenarios", "Mozilla/5.0", b""),
+        ("b_model", 3.0, "POST", "/forecast", "python-requests/2.32", b"x=1"),   # a_front -> b_model
+        ("a_front", 3.5, "POST", "/run", "Mozilla/5.0", b"scenario=downside"),
+    ]
+    for k, (app, t, method, path, ua, body) in enumerate(reqs, 1):
+        d = traces / f"{app}_calls" / "requests"
+        d.mkdir(parents=True, exist_ok=True)
+        meta = {"n": k, "time": t, "method": method, "host": "127.0.0.1:" + ("5301" if app == "a_front" else "5302"),
+                "path": path, "query": "", "content_type": "application/x-www-form-urlencoded" if body else "",
+                "user_agent": ua, "body_file": None, "body_skipped": None, "status": "200 OK"}
+        if body:
+            meta["body_file"] = f"{k:04d}.body"
+            (d / meta["body_file"]).write_bytes(body)
+        (d / f"{k:04d}.json").write_text(json.dumps(meta))
+    r = subprocess.run([sys.executable, MYDBG, "make-script", str(traces), "--name", "s1"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "left out 1 request" in r.stdout
+    script = (tmp_path / "proj" / "mydbg_sessions" / "s1" / "session.py").read_text()
+    steps = [ln.strip() for ln in script.splitlines() if ln.strip().startswith("send(")]
+    assert steps == ["send('POST', '/login', form={'user': 'ana'}, app='a_front')",
+                     "send('GET', '/scenarios', app='b_model')",
+                     "send('POST', '/run', form={'scenario': 'downside'}, app='a_front')"]
+    assert "'b_model': 'http://127.0.0.1:5302'" in script
