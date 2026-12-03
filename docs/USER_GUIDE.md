@@ -181,7 +181,7 @@ once in that terminal. Each app writes its own report and saved calls to `mydbg_
 | Option | What it does |
 |---|---|
 | `--only a_front,b_model` | Start only these apps |
-| `--app-file main.py` | The file name to look for in each folder (default `app.py`) |
+| `--app-file main.py` | The app file's name in each folder, if automatic detection picks the wrong one (by default the `.py` file that creates a Flask app and runs it) |
 | `--out-dir DIR` | Where the reports go |
 | `--all`, `--calls-only`, `--detail A,B`, `--max-calls N`, … | As in record mode, applied to every app |
 

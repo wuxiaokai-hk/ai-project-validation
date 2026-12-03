@@ -374,3 +374,16 @@ def test_make_script_merges_browser_requests_from_all_apps(tmp_path):
                      "send('GET', '/scenarios', app='b_model')",
                      "send('POST', '/run', form={'scenario': 'downside'}, app='a_front')"]
     assert "'b_model': 'http://127.0.0.1:5302'" in script
+
+
+def test_app_files_are_found_whatever_their_name(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(ROOT)
+    sys.modules.pop("mydbg", None)
+    from mydbg import _find_app_files
+    d = tmp_path / "model"
+    d.mkdir()
+    (d / "model_server.py").write_text("from flask import Flask\napp = Flask(__name__)\n"
+                                       "if __name__ == '__main__':\n    app.run(port=5302)\n")
+    (d / "model.py").write_text("def expected_loss(x):\n    return x\n")              # helper: not an app
+    (d / "routes.py").write_text("from flask import Flask\napp = Flask(__name__)\n")  # never started
+    assert [os.path.basename(p) for p in _find_app_files(str(d))] == ["model_server.py"]
