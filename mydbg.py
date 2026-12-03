@@ -2297,6 +2297,10 @@ def _record_apps(a):
     """python mydbg.py record-apps CODE_DIR [options]: start every app under CODE_DIR, each one recorded.
     With --session NAME(s): run saved sessions instead of clicking (each in a fresh start of the apps)."""
     a = list(a)
+    if any(x.strip() in ("\\", "^", "`") for x in a):
+        sys.exit("[mydbg] a '\\' on its own: that breaks a long command over several lines on Mac/Linux only.\n"
+                 "        On Windows, put the whole command on ONE line (or end lines with ^ in cmd / Anaconda Prompt,\n"
+                 "        ` in PowerShell). Easiest: run  python mydbg_app.py init  once, then just  python mydbg_app.py")
     check_only = "--check-only" in a
     a = [x for x in a if x != "--check-only"]
     takes_value = {"--app-file", "--only", "--apps-file", "--out-dir", "--root", "--cwd", "--session", "--website",

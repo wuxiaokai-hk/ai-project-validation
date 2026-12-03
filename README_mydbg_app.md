@@ -134,6 +134,13 @@ python ~/tools/mydbg_app.py services/storefront/start_storefront.py \
                             jobs/reporting/monthly/report_service.py
 ```
 
+The `\` at the end of a line continues the command on the next line, **on Mac/Linux only**. On Windows,
+type it all on one line (or end each line with `^` in Anaconda Prompt / cmd, or with `` ` `` in PowerShell):
+
+```
+python C:\tools\mydbg_app.py services\storefront\start_storefront.py services\pricing\engine\pricing_server.py services\inventory\inventory_api.py jobs\reporting\monthly\report_service.py
+```
+
 **b) Keep that list in a file**, so you don't type it every time. Create `my_apps.txt` in the project
 folder, one file per line (paths relative to the list file; `#` starts a comment):
 
