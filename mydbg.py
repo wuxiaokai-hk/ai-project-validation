@@ -2090,6 +2090,8 @@ def _run_apps_once(apps, pass_opts, root, out_dir, session):
     os.makedirs(out_dir, exist_ok=True)
     procs, ready, hints = [], set(), {}
     env = dict(os.environ, PYTHONUNBUFFERED="1", MYDBG_NO_ASK="1", MYDBG_WEB="1")
+    import tempfile
+    stop_dir = tempfile.mkdtemp(prefix="mydbg_stop_")
     win = os.name == "nt"
     run_in = None
     if "--cwd-for-apps" in pass_opts:
@@ -2098,7 +2100,8 @@ def _run_apps_once(apps, pass_opts, root, out_dir, session):
     for name, f in apps:
         cmd = [sys.executable, _THIS, "record", *pass_opts, "--root", root,
                "--out", os.path.join(out_dir, name + ".html"), f]
-        p = subprocess.Popen(cmd, cwd=run_in or os.path.dirname(f), env=env, stdout=subprocess.PIPE,
+        p_env = dict(env, MYDBG_STOP_FILE=os.path.join(stop_dir, name + ".stop"))
+        p = subprocess.Popen(cmd, cwd=run_in or os.path.dirname(f), env=p_env, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, bufsize=1,
                              creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if win else 0)
         procs.append((name, p))
@@ -2141,10 +2144,16 @@ def _run_apps_once(apps, pass_opts, root, out_dir, session):
                 time.sleep(0.5)
     except KeyboardInterrupt:
         interrupted = True
-    print("\n[mydbg] stopping the apps and writing the reports...", flush=True)
-    if interrupted:
-        time.sleep(1.5)                        # Ctrl+C in a terminal already reached the apps
-    for _, p in procs:
+    print("\n[mydbg] stopping the apps and writing the reports (this can take a moment)...", flush=True)
+    for name, _ in procs:                      # 1) ask each app to stop: it writes its report, then exits
+        try:
+            open(os.path.join(stop_dir, name + ".stop"), "w").close()
+        except OSError:
+            pass
+    t0 = time.time()
+    while time.time() - t0 < 20 and any(p.poll() is None for _, p in procs):
+        time.sleep(0.3)
+    for _, p in procs:                         # 2) fallback for an app that didn't react: a stop signal
         if p.poll() is None:
             try:
                 p.send_signal(signal.CTRL_BREAK_EVENT if win else signal.SIGINT)
@@ -2158,12 +2167,42 @@ def _run_apps_once(apps, pass_opts, root, out_dir, session):
             print(f"[mydbg] {name} did not stop; killing it (its report may be missing)", flush=True)
             p.kill()
     time.sleep(0.3)
+    try:
+        import shutil
+        shutil.rmtree(stop_dir, ignore_errors=True)
+    except Exception:
+        pass
     print("[mydbg] reports:", flush=True)
-    for name, _ in procs:
+    missing = []
+    for name, p in procs:
         html_path = os.path.join(out_dir, name + ".html")
-        state = "" if os.path.exists(html_path) else "   (missing)"
-        print(f"   {html_path}{state}", flush=True)
+        if os.path.exists(html_path):
+            print(f"   {html_path}", flush=True)
+        else:
+            missing.append(name)
+            print(f"   {html_path}   (missing: {name} ended with exit code {p.returncode}; "
+                  f"see its messages above)", flush=True)
+    if missing:
+        print(f"[mydbg] no report for {', '.join(missing)}: that app stopped before it could write it, usually "
+              f"because it failed at start (look for a Traceback with its name above) or was closed from outside.",
+              flush=True)
     return "stop" if interrupted else "ok"
+
+
+def _watch_stop_file(path):
+    """mydbg_app asks a recorded app to stop by creating this file (works the same on Windows, where console
+    signals often don't reach the apps). The app then stops as after Ctrl+C and writes its report."""
+    if not path:
+        return
+    import _thread
+
+    def watch():
+        while True:
+            time.sleep(0.3)
+            if os.path.exists(path):
+                _thread.interrupt_main()          # like Ctrl+C in this app: recording ends, report is written
+                return
+    threading.Thread(target=watch, daemon=True, name="mydbg-stop-watch").start()
 
 
 def _ctrl_c_on():
@@ -2304,6 +2343,7 @@ def _main():
           f"the report is written at the end", file=sys.stderr)
     t0, crash = time.perf_counter(), None
     rec.t_start = rec.last_progress = t0
+    _watch_stop_file(os.environ.get("MYDBG_STOP_FILE"))
     _no_reloader()
     if os.environ.get("MYDBG_WEB") or (script and "flask" in open(script, encoding="utf-8", errors="ignore").read().lower()):
         _log_requests(data_dir, rec.max_bytes)

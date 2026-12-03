@@ -350,6 +350,7 @@ HTTP to be running (e.g. the inventory app).
 | An app is missing from the `apps:` line | Its file wasn't recognised, or its folder has several app files: name it with `--app-file NAME`, or list the app files directly |
 | Some of my functions don't show up | They live outside the folder with the apps (e.g. a shared `common/` folder): add `--root .` (run from the project folder) or `--root /path/to/project` |
 | `ModuleNotFoundError` | Wrong environment: activate the one you use in Spyder |
+| A report is listed as `(missing)` | That app stopped before it could write it: it failed at start (look for a `Traceback` with its name above) or its window was closed. Make sure you have the latest version (`git pull`); stop with Ctrl+C once in the mydbg_app window and wait for `[mydbg] reports:` |
 | The website shows `Expecting value: line 1 column 1 (char 0)` (or another app error) | One app asked another for data and got an error page instead. Look in Terminal for a `Traceback` labelled with the other app's name: its last line says what went wrong |
 | `FileNotFoundError` for a relative path like `data/input.csv` | Each app runs in its own folder (Spyder's default). If your code opens files relative to the project folder, add `--cwd .` (run from the project folder) or `--cwd /path/to/folder`. mydbg_app prints this hint when it happens |
 | Replaying a click fails with `ConnectionError` | Start the apps that click calls (e.g. the inventory app), or replay the calls inside it instead |
