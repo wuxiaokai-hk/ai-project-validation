@@ -30,6 +30,10 @@ mydbg.py - validate a Python project you did not write line by line (for example
         --max-mb N        don't save a single object bigger than N MB (default 200)
         --rows N          DataFrame preview rows in report     (default 5)
 
+   Web apps (e.g. several Flask apps in code/<app>/app.py): start them all, each recorded,
+      python mydbg.py record-apps code            (Ctrl+C when done -> mydbg_traces/<app>.html)
+      options: --only a,b   --app-file app.py   --out-dir DIR   and the recording options above
+
 3) REPLAY a saved call (in Python / Jupyter / Spyder):
       from mydbg import load_call, list_calls
       list_calls()                          # table of all saved calls
@@ -56,6 +60,8 @@ import reprlib
 import datetime
 import importlib
 import importlib.util
+import itertools
+import threading
 from collections import Counter
 
 _THIS = os.path.abspath(__file__)
@@ -408,6 +414,37 @@ def _frame_qualname(frame):
     return qn or code.co_name
 
 
+_VIEW_CODES = {}
+
+
+def _web_request(code):
+    """If `code` is a Flask route function handling a web request right now: what the browser sent
+    (method, path, query, body), so replay can recreate the request. None otherwise."""
+    fl = sys.modules.get("flask")
+    if fl is None:
+        return None
+    try:
+        if not fl.has_request_context():
+            return None
+        app = fl.current_app._get_current_object()
+        views = app.view_functions
+        cached = _VIEW_CODES.get(id(app))
+        if cached is None or cached[0] != len(views):
+            import inspect
+            cached = _VIEW_CODES[id(app)] = (len(views), {getattr(inspect.unwrap(v), "__code__", None)
+                                                          for v in views.values()})
+        if code not in cached[1]:
+            return None
+        r = fl.request
+        body = r.get_data(cache=True)
+        preview = (r.get_json(silent=True) if r.is_json else None) or (r.form.to_dict() if r.form else None) \
+            or body[:500].decode("utf-8", "replace")
+        return {"method": r.method, "path": r.path, "query": r.query_string.decode("utf-8", "replace"),
+                "content_type": r.content_type, "body": body, "body_preview": preview}
+    except Exception:
+        return None
+
+
 def _code_ref(v):
     """(file, first line, qualname) of a Python function / method, else None."""
     code = getattr(v, "__code__", None) or getattr(getattr(v, "__func__", None), "__code__", None)
@@ -483,6 +520,13 @@ def _interesting(k, v):
 
 
 class Recorder:
+    @property
+    def stack(self):
+        st = getattr(self._tls, "stack", None)
+        if st is None:
+            st = self._tls.stack = []
+        return st
+
     def __init__(self, root, script, data_dir, max_calls=20, max_lines=2000, rows=5, max_mb=200,
                  title=None, main_module=None):
         self.mine = _Filter(root)
@@ -496,7 +540,9 @@ class Recorder:
         self.obj_dir = os.path.join(self.data_dir, "objects")
         os.makedirs(self.obj_dir, exist_ok=True)
         self.stored, self.bytes_written = set(), 0
-        self.stack, self.roots = [], []
+        self._tls = threading.local()          # each thread (e.g. each web request) has its own call stack
+        self.roots = []
+        self._ids = itertools.count(1)
         self.counts = Counter()
         self.src = {}
         self.next_id = 1
@@ -568,8 +614,12 @@ class Recorder:
         node.globs = [(k, _value_html(v, self.rows)) for k, v in globs.items()]
         outer = {k: loc[k] for k in co.co_freevars if k in loc}      # closure variables (nested functions)
         node.globs += [(k, _value_html(v, self.rows), "outer") for k, v in outer.items()]
-        node.cid = self.next_id
-        self.next_id += 1
+        req = _web_request(co)                                     # a Flask route handling a web request
+        if req:
+            node.globs.append(("request", f"<code>{html.escape(req['method'] + ' ' + req['path'])}</code> "
+                                          f"{_value_html(req['body_preview'], self.rows)}", "web"))
+        node.cid = next(self._ids)
+        self.next_id = node.cid + 1
         node.parent_cid = parent.cid if parent else None
         if co.co_flags & _CO_GENLIKE:
             return                                    # generator resumes are not real calls
@@ -581,6 +631,7 @@ class Recorder:
             "kwonly": co.co_kwonlyargcount,
             "varargs": bool(co.co_flags & _CO_VARARGS), "varkw": bool(co.co_flags & _CO_VARKW),
             "names": list(names), "parent": node.parent_cid,
+            "web_request": {k: v for k, v in req.items() if k != "body_preview"} if req else None,
             "python": sys.version.split()[0],
             # where each function input is defined, so replay can stand in for it if it can't be loaded
             "refs": {k: r for k, r in ((k, _code_ref(v)) for k, v in inputs.items()) if r},
@@ -764,7 +815,8 @@ class Recorder:
             for k, _, h in n.args:
                 out.append(f"<tr><td class=k>{e(k)}</td><td>{h}</td></tr>")
             for k, h, *tag in n.globs:
-                label = "from enclosing function" if tag else "global"
+                label = {"outer": "from enclosing function", "web": "what the browser sent"}.get(
+                    tag[0] if tag else "", "global")
                 out.append(f'<tr><td class=k>{e(k)} <span class="gl">{label}</span></td><td>{h}</td></tr>')
             out.append("</table>")
         if n.name != "<module>":
@@ -935,11 +987,29 @@ def _script_module(script):
     with open(script, encoding="utf-8") as f:
         tree = ast.parse(f.read(), script)
     keep = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-    tree.body = [s for s in tree.body if isinstance(s, keep)]
     mod = types.ModuleType("_mydbg_script")
     mod.__file__ = script
     sys.modules["_mydbg_script"] = mod
-    exec(compile(tree, script, "exec"), mod.__dict__)
+
+    def run(stmt):
+        exec(compile(ast.Module(body=[stmt], type_ignores=[]), script, "exec"), mod.__dict__)
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):                  # simple constants only (no data loading)
+            try:
+                ast.literal_eval(stmt.value)
+            except Exception:
+                continue
+        elif not isinstance(stmt, keep):
+            continue
+        try:
+            run(stmt)
+        except Exception:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.decorator_list:
+                stmt.decorator_list = []                  # e.g. @app.route(...): keep the plain function
+                try:
+                    run(stmt)
+                except Exception:
+                    pass
     _SCRIPT_MODS[script] = mod
     return mod
 
@@ -1216,6 +1286,39 @@ class Call:
         stand_in.__name__ = f"recorded_{name}"
         return stand_in
 
+    def _in_request(self, run, override=None):
+        """Calls that handled a web request run inside the same request again (method, path, form/JSON).
+        `override` changes fields the browser sent, e.g. {"scenario": "upside"}."""
+        req = self.meta.get("web_request")
+        if not req:
+            if override:
+                raise TypeError("_request=... only applies to a call that handled a web request")
+            return run()
+        req = dict(req)
+        if override:
+            import json
+            from urllib.parse import parse_qsl, urlencode
+            ct = (req.get("content_type") or "").lower()
+            if "json" in ct:
+                d = json.loads(req["body"] or b"{}")
+                d.update(override)
+                req["body"] = json.dumps(d).encode()
+            elif "form" in ct or req["method"] in ("POST", "PUT", "PATCH"):
+                d = dict(parse_qsl(req["body"].decode("utf-8", "replace")))
+                d.update({k: str(v) for k, v in override.items()})
+                req["body"] = urlencode(d).encode()
+                req["content_type"] = req.get("content_type") or "application/x-www-form-urlencoded"
+            else:                                           # GET: options are in the URL query
+                d = dict(parse_qsl(req["query"]))
+                d.update({k: str(v) for k, v in override.items()})
+                req["query"] = urlencode(d)
+        import flask
+        app = next((v for v in vars(self._module()).values() if isinstance(v, flask.Flask)), None) \
+            or flask.Flask("mydbg_replay")
+        with app.test_request_context(req["path"], method=req["method"], query_string=req["query"],
+                                      data=req["body"], content_type=req["content_type"]):
+            return run()
+
     def _with_globals(self, fn, run, override=None):
         g = fn.__globals__
         saved = self._load("globals")
@@ -1231,20 +1334,23 @@ class Call:
                 else:
                     g[k] = v
 
-    def rerun(self, _globals=None, **changes):
+    def rerun(self, _globals=None, _request=None, **changes):
         """Run the function again on the saved inputs (and saved globals).
-        Change inputs by name: rerun(lags=5).  Change globals: rerun(_globals={"SCENARIO": {...}})."""
+        Change inputs by name: rerun(lags=5).  Change globals: rerun(_globals={"SCENARIO": {...}}).
+        For a call that handled a web request (a Flask route), change what the browser sent:
+        rerun(_request={"scenario": "upside"})."""
         fn = self.func
         args, kwargs = self._args(changes)
-        return self._with_globals(fn, lambda: fn(*args, **kwargs), _globals)
+        return self._with_globals(fn, lambda: self._in_request(lambda: fn(*args, **kwargs), _request), _globals)
 
-    def debug(self, _globals=None, **changes):
+    def debug(self, _globals=None, _request=None, **changes):
         """Step through the function in pdb (library code skipped) with the saved inputs."""
         fn = self.func
         args, kwargs = self._args(changes)
         dbg = ProjectPdb(self.meta["root"])
         print(_BANNER)
-        return self._with_globals(fn, lambda: dbg.runcall(fn, *args, **kwargs), _globals)
+        return self._with_globals(fn, lambda: self._in_request(lambda: dbg.runcall(fn, *args, **kwargs),
+                                                               _request), _globals)
 
     def check(self, _globals=None, **changes):
         """Rerun and compare with the saved output. Returns True / False and prints the difference."""
@@ -1276,6 +1382,9 @@ _NOTE = ("(If you did not change anything: the function also depends on somethin
 
 
 def _compare(a, b):
+    if hasattr(a, "get_data") and hasattr(b, "get_data") and hasattr(a, "status_code"):   # web responses
+        body = (lambda r: r.get_json(silent=True) if getattr(r, "is_json", False) else r.get_data(as_text=True))
+        a, b = (a.status_code, body(a)), (b.status_code, body(b))
     try:
         import pandas as pd
         if isinstance(a, pd.DataFrame) and isinstance(b, pd.DataFrame):
@@ -1348,8 +1457,148 @@ def _console_script(name):
              f"        Activate the environment where '{name}' is installed, or give a .py file / -m module.")
 
 
+def _ask_how_much():
+    """Ask (in a terminal) how much to record. Returns (calls_only, detail)."""
+    if not (sys.stdin.isatty() and sys.stderr.isatty()) or os.environ.get("MYDBG_NO_ASK"):
+        return False, ""
+    print("[mydbg] How much do you want to record?\n"
+          "          Enter      = everything: every call + every code line (slowest, most detail)\n"
+          "          c          = calls only: inputs and outputs of every call (fast)\n"
+          "          names      = calls only, plus code lines inside these functions/files,\n"
+          "                       e.g.  fit_ardl,literature.py\n"
+          "        (skip this question next time with --all, --calls-only or --detail ...)", file=sys.stderr)
+    try:
+        ans = input("        > ").strip()
+    except EOFError:
+        ans = ""
+    if ans.lower() in ("c", "calls", "calls only"):
+        return True, ""
+    return False, ans
+
+
+def _no_reloader():
+    """Flask/Werkzeug's auto-reloader restarts the app in a new process that would not be recorded:
+    keep the app in this process while recording."""
+    try:
+        import werkzeug.serving as ws
+    except Exception:
+        return
+    orig = ws.run_simple
+    if getattr(orig, "_mydbg", False):
+        return
+
+    def run_simple(*a, **k):
+        if k.get("use_reloader"):
+            print("[mydbg] Flask auto-reloader turned off while recording (restart the app to pick up edits)",
+                  file=sys.stderr)
+        k["use_reloader"] = False
+        return orig(*a, **k)
+    run_simple._mydbg = True
+    ws.run_simple = run_simple
+
+
+def _record_apps(a):
+    """python mydbg.py record-apps CODE_DIR [options]: start every app under CODE_DIR, each one recorded."""
+    import signal
+    import subprocess
+    pass_opts, code_dir, app_file, only, out_dir = [], None, "app.py", None, None
+    with_value = {"--max-calls", "--max-lines", "--rows", "--max-mb", "--skip", "--detail"}
+    i = 0
+    while i < len(a):
+        x = a[i]
+        if x == "--app-file":
+            app_file = a[i + 1]; i += 2
+        elif x == "--only":
+            only = [p.strip() for p in a[i + 1].split(",") if p.strip()]; i += 2
+        elif x == "--out-dir":
+            out_dir = a[i + 1]; i += 2
+        elif x in with_value:
+            pass_opts += [x, a[i + 1]]; i += 2
+        elif x in ("--all", "--calls-only"):
+            pass_opts.append(x); i += 1
+        elif code_dir is None:
+            code_dir = os.path.abspath(x); i += 1
+        else:
+            sys.exit(f"[mydbg] unexpected argument: {x}")
+    if not code_dir or not os.path.isdir(code_dir):
+        sys.exit("[mydbg] usage: python mydbg.py record-apps CODE_FOLDER [--only a,b] [--app-file app.py] "
+                 "[--out-dir DIR] [--all | --calls-only | --detail A,B]")
+    apps = []
+    for d in [code_dir] + sorted(os.path.join(code_dir, n) for n in os.listdir(code_dir)):
+        f = os.path.join(d, app_file)
+        if os.path.isdir(d) and os.path.isfile(f) and (not only or os.path.basename(d) in only):
+            apps.append((os.path.basename(d), f))
+    if not apps:
+        sys.exit(f"[mydbg] no {app_file} found in {code_dir} or its subfolders")
+    if not any(o in pass_opts for o in ("--all", "--calls-only", "--detail")):
+        calls_only, detail = _ask_how_much()
+        pass_opts += ["--calls-only"] if calls_only else (["--detail", detail] if detail else ["--all"])
+    out_dir = os.path.abspath(out_dir or os.path.join(os.path.dirname(code_dir), "mydbg_traces"))
+    os.makedirs(out_dir, exist_ok=True)
+
+    procs = []
+    env = dict(os.environ, PYTHONUNBUFFERED="1", MYDBG_NO_ASK="1")
+    win = os.name == "nt"
+    for name, f in apps:
+        cmd = [sys.executable, _THIS, "record", *pass_opts, "--root", code_dir,
+               "--out", os.path.join(out_dir, name + ".html"), f]
+        p = subprocess.Popen(cmd, cwd=os.path.dirname(f), env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, bufsize=1,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if win else 0)
+        procs.append((name, p))
+
+        def pump(name=name, p=p):
+            for line in p.stdout:
+                sys.stdout.write(f"[{name}] {line}")
+                sys.stdout.flush()
+        threading.Thread(target=pump, daemon=True).start()
+    print(f"[mydbg] started {len(procs)} app(s), each recorded: {', '.join(n for n, _ in procs)}\n"
+          f"[mydbg] use the website as usual; press Ctrl+C here when done to write the reports "
+          f"to {out_dir}", flush=True)
+    try:
+        while any(p.poll() is None for _, p in procs):
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    print("\n[mydbg] stopping the apps and writing the reports...", flush=True)
+    time.sleep(1.5)                            # Ctrl+C in a terminal already reached the apps
+    for _, p in procs:
+        if p.poll() is None:
+            try:
+                p.send_signal(signal.CTRL_BREAK_EVENT if win else signal.SIGINT)
+            except Exception:
+                pass
+    deadline = time.time() + 300
+    for name, p in procs:
+        try:
+            p.wait(timeout=max(1, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            print(f"[mydbg] {name} did not stop; killing it (its report may be missing)", flush=True)
+            p.kill()
+    time.sleep(0.3)
+    print("[mydbg] reports:", flush=True)
+    for name, _ in procs:
+        html_path = os.path.join(out_dir, name + ".html")
+        state = "" if os.path.exists(html_path) else "   (missing)"
+        print(f"   {html_path}{state}", flush=True)
+
+
+def _ctrl_c_on():
+    """Make Ctrl+C stop the program even if it was started with Ctrl+C ignored (as background jobs and
+    some IDE launchers are); recording then ends normally and the report is written."""
+    try:
+        import signal
+        if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+    except (ValueError, OSError):
+        pass
+
+
 def _main():
+    _ctrl_c_on()
     a = sys.argv[1:]
+    if a and a[0] == "record-apps":
+        return _record_apps(a[1:])
     if len(a) < 2 or a[0] not in ("step", "record"):
         print(__doc__); sys.exit(1)
     mode = a.pop(0)
@@ -1377,7 +1626,10 @@ def _main():
         kind = "script"
         script = target_file = os.path.abspath(a[0])
         sys.argv = a
-        title = " ".join([os.path.basename(script)] + a[1:])
+        shown = os.path.basename(script)
+        if shown in ("app.py", "main.py", "run.py", "__main__.py"):        # e.g. code/b_model/app.py
+            shown = os.path.basename(os.path.dirname(script)) + "/" + shown
+        title = " ".join([shown] + a[1:])
     else:                                                # python mydbg.py record creditloss run ...
         kind = "command"
         ep = _console_script(a[0])
@@ -1438,22 +1690,8 @@ def _main():
     rec = Recorder(root, script, data_dir, int(opts["--max-calls"]), int(opts["--max-lines"]),
                    int(opts["--rows"]), float(opts["--max-mb"]), title=title, main_module=main_module)
     detail = opts["--detail"]
-    if (not (calls_only or full or detail) and sys.stdin.isatty() and sys.stderr.isatty()
-            and not os.environ.get("MYDBG_NO_ASK")):
-        print("[mydbg] How much do you want to record?\n"
-              "          Enter      = everything: every call + every code line (slowest, most detail)\n"
-              "          c          = calls only: inputs and outputs of every call (fast)\n"
-              "          names      = calls only, plus code lines inside these functions/files,\n"
-              "                       e.g.  fit_ardl,literature.py\n"
-              "        (skip this question next time with --all, --calls-only or --detail ...)", file=sys.stderr)
-        try:
-            ans = input("        > ").strip()
-        except EOFError:
-            ans = ""
-        if ans.lower() in ("c", "calls", "calls only"):
-            calls_only = True
-        elif ans:
-            detail = ans
+    if not (calls_only or full or detail):
+        calls_only, detail = _ask_how_much()
     rec.calls_only = calls_only
     rec.detail = [p.strip().replace("\\", "/") for p in detail.split(",") if p.strip()]
     rec.skip = [p.strip().replace("\\", "/") for p in opts["--skip"].split(",") if p.strip()]
@@ -1463,6 +1701,8 @@ def _main():
           f"the report is written at the end", file=sys.stderr)
     t0, crash = time.perf_counter(), None
     rec.t_start = rec.last_progress = t0
+    _no_reloader()
+    threading.settrace(rec.global_trace)       # also record work done in threads (e.g. web requests)
     sys.settrace(rec.global_trace)
     try:
         run()
@@ -1475,6 +1715,12 @@ def _main():
         raise
     finally:
         sys.settrace(None)
+        threading.settrace(None)
+        try:                                   # a second Ctrl+C must not interrupt writing the report
+            import signal
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
         if sys.stderr.isatty():
             sys.stderr.write("\n")
         print("[mydbg] writing report...", file=sys.stderr)

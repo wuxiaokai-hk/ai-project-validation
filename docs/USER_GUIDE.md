@@ -162,6 +162,52 @@ replaced by "not saved" in the saved call.
 
 Run times include the slowdown from recording. Use them to compare calls, not as real timings.
 
+
+## Web apps (Flask)
+
+For a project made of several web apps, for example `code/a_front/app.py`, `code/b_model/app.py` and so on,
+each normally started in its own console, start them all at once, each one recorded:
+
+```
+python mydbg.py record-apps code
+```
+
+or, the same thing, `python mydbg_app.py code` (keep `mydbg_app.py` next to `mydbg.py`).
+
+Then use the website as usual: pick options, click Run, as often as you like. When done, press **Ctrl+C**
+once in that terminal. Each app writes its own report and saved calls to `mydbg_traces/` next to `code`:
+`mydbg_traces/b_model.html` and `mydbg_traces/b_model_calls/`, and so on.
+
+| Option | What it does |
+|---|---|
+| `--only a_front,b_model` | Start only these apps |
+| `--app-file main.py` | The file name to look for in each folder (default `app.py`) |
+| `--out-dir DIR` | Where the reports go |
+| `--all`, `--calls-only`, `--detail A,B`, `--max-calls N`, … | As in record mode, applied to every app |
+
+Notes:
+
+- Run it from a terminal with the same Python environment you use in Spyder (`conda activate …`), from
+  the project folder. Each app runs in its own folder, as when you start it yourself.
+- Each click is recorded in the app that handles it: the route function (for example `forecast`) comes
+  first, with **what the browser sent** (method, path, form fields or JSON) in its INPUTS, then the calls
+  it made.
+- Flask's auto-reloader is turned off while recording (it would restart the app in a process that is not
+  recorded). Restart `record-apps` to pick up code edits.
+- One app can also be recorded on its own: `python mydbg.py record --root code code/b_model/app.py`.
+
+**Replay a click without the browser.** Load the route call and rerun it: mydbg recreates the same request.
+
+```python
+c = load_call(5, folder="mydbg_traces/b_model_calls")     # the /forecast route, from one click
+c.check()                                                # same request -> same response?
+c.rerun(_request={"scenario": "upside", "lgd": 0.6})      # the same click with other options
+load_call(8, folder="mydbg_traces/b_model_calls").rerun(lgd=0.6)   # or any model call inside it
+```
+
+If the route calls another app over HTTP (for example the data app), that app must be running for the
+route replay; replaying the model calls inside it needs no app at all.
+
 ## Replay saved calls
 
 Every call recorded in full can be loaded in Python, Jupyter or Spyder with its real input objects and

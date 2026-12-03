@@ -220,3 +220,67 @@ def test_nested_lambda_and_decorated_functions_replay(tmp_path, monkeypatch):
     stressed = [load_call(int(i), folder=str(tmp_path / "trace_calls")) for i in ids]
     stressed = next(c for c in stressed if c.name == "stressed")
     assert stressed.rerun(level=1.0) == 55.00000000000001 or abs(stressed.rerun(level=1.0) - 55.0) < 1e-9
+
+
+THREADED = '''
+import threading
+
+def work(x):
+    return x * 3
+
+def worker(out):
+    out.append(work(7))
+
+out = []
+t = threading.Thread(target=worker, args=(out,))
+t.start(); t.join()
+'''
+
+
+def test_work_done_in_threads_is_recorded(tmp_path):
+    (tmp_path / "threaded.py").write_text(THREADED)
+    r = subprocess.run([sys.executable, MYDBG, "record", "--all", "threaded.py"], cwd=tmp_path,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    index = (tmp_path / "trace_calls" / "index.csv").read_text()
+    assert "worker" in index and "work" in index
+
+
+WEBAPP = '''
+from flask import Flask, request, jsonify
+
+app = Flask(__name__)
+
+def expected_loss(ead, pd_, lgd):
+    return ead * pd_ * lgd
+
+@app.route("/run", methods=["POST"])
+def run():
+    lgd = float(request.form["lgd"])
+    return jsonify({"el": expected_loss(1000.0, 0.02, lgd)})
+
+if __name__ == "__main__":
+    client = app.test_client()          # what the browser would send when you click Run
+    client.post("/run", data={"lgd": "0.5"})
+'''
+
+
+def test_web_route_replays_with_the_recorded_request(tmp_path, monkeypatch):
+    pytest = __import__("pytest")
+    pytest.importorskip("flask")
+    (tmp_path / "webapp.py").write_text(WEBAPP)
+    r = subprocess.run([sys.executable, MYDBG, "record", "--all", "webapp.py"], cwd=tmp_path,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    html = (tmp_path / "trace.html").read_text(encoding="utf-8")
+    assert "what the browser sent" in html
+    monkeypatch.syspath_prepend(ROOT)
+    sys.modules.pop("mydbg", None)
+    from mydbg import list_calls, load_call
+    calls = list_calls(str(tmp_path / "trace_calls"))
+    rid = int(calls.index[calls["function"] == "run"][0]) if hasattr(calls, "columns") else \
+        int(next(r["id"] for r in calls if r["function"] == "run"))
+    c = load_call(rid, folder=str(tmp_path / "trace_calls"))
+    assert c.meta["web_request"]["path"] == "/run"
+    assert c.check()                                        # same request, same response
+    assert c.rerun(_request={"lgd": "0.25"}).get_json() == {"el": 5.0}
