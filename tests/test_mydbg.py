@@ -452,3 +452,58 @@ def test_a_recorded_app_stops_and_writes_its_report_when_asked_by_file(tmp_path)
     stop.write_text("")                                    # what mydbg_app does to stop an app (no signals)
     p.wait(timeout=20)
     assert (tmp_path / "trace.html").exists()              # the report was written
+
+
+def _mini_project(root):
+    (root / "web" / "templates").mkdir(parents=True)
+    (root / "web" / "front_app.py").write_text("from flask import Flask, render_template\napp = Flask(__name__)\n"
+                                              "if __name__ == '__main__':\n    app.run(port=5899)\n")
+    (root / "api").mkdir()
+    (root / "api" / "server.py").write_text("from flask import Flask\nimport json\napp = Flask(__name__)\n"
+                                            "CFG = json.load(open('config/settings.json'))\n"
+                                            "if __name__ == '__main__':\n    app.run(port=5898)\n")
+    (root / "config").mkdir()
+    (root / "config" / "settings.json").write_text("{}")
+
+
+def test_init_writes_a_settings_file_that_is_used_later(tmp_path, monkeypatch):
+    import mydbg
+    _mini_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    mydbg._init_settings(["."])
+    text = (tmp_path / "mydbg_app.ini").read_text()
+    assert "web/front_app.py" in text and "api/server.py" in text
+    assert "website = front_app" in text or "website = web" in text        # the page-serving app is the website
+    text = text.replace("# cwd = .", "cwd = .").replace("record = calls", "record = everything")
+    (tmp_path / "mydbg_app.ini").write_text(text)
+    args = mydbg._settings_to_args(str(tmp_path / "mydbg_app.ini"))
+    assert str(tmp_path / "api" / "server.py") in args
+    assert args[args.index("--cwd") + 1] == str(tmp_path) and "--all" in args
+    assert mydbg._find_settings(str(tmp_path / "api")) == str(tmp_path / "mydbg_app.ini")   # found from below
+
+
+def test_check_up_finds_busy_ports_and_files_read_by_relative_path(tmp_path, monkeypatch, capsys):
+    import socket
+    import mydbg
+    _mini_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    apps = [("front", str(tmp_path / "web" / "front_app.py")), ("server", str(tmp_path / "api" / "server.py"))]
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 5899))
+        s.listen()
+        assert mydbg._check_apps(apps, None, str(tmp_path)) is False       # port in use -> do not start
+    out = capsys.readouterr().out
+    assert "port 5899 is already in use" in out
+    assert "config/settings.json" in out and "--cwd ." in out              # runs in api/, file is at the top
+    assert mydbg._check_apps(apps, str(tmp_path), str(tmp_path)) is True    # with --cwd . all is fine
+
+
+def test_reports_index_links_every_report_and_session(tmp_path):
+    import mydbg
+    for folder in (tmp_path, tmp_path / "runs" / "holiday"):
+        (folder / "shop_calls").mkdir(parents=True)
+        (folder / "shop.html").write_text("<html></html>")
+        (folder / "shop_calls" / "index.csv").write_text("n,fn\n1,a\n2,b\n")
+    page = open(mydbg._write_reports_index(str(tmp_path))).read()
+    assert "href='shop.html'" in page and "href='runs/holiday/shop.html'" in page
+    assert "Session: holiday" in page and "<td>2</td>" in page

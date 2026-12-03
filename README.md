@@ -73,7 +73,7 @@ Only the `monthly_payment` calls (and `portfolio_report`, which contains them) r
 | Step | `python mydbg.py step my_model.py` | Walk through line by line, like pdb, where `s` only enters the project's own functions |
 | Record | `python mydbg.py record my_model.py` | Run once and get the HTML report of every call, plus each call saved to disk |
 | Replay | `load_call(24)` in Python or Jupyter | Inspect one call's inputs and output, rerun it, check it, or step through it |
-| Web apps | `python mydbg_app.py code` | Start several web apps (e.g. Flask), each recorded; click in the website; replay any click without the browser. See **[README_mydbg_app.md](README_mydbg_app.md)** |
+| Web apps | `python mydbg_app.py init`, then `python mydbg_app.py` | Start several web apps (e.g. Flask), each recorded; click in the website; replay any click without the browser. See **[README_mydbg_app.md](README_mydbg_app.md)** |
 
 The target can be a script, a module (`-m pkg.cli ...`) or an installed command (`mydbg record mytool run
 --config cfg.yaml`). For large projects, `--calls-only` records calls with their inputs and outputs but not

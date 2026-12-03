@@ -51,7 +51,75 @@ script that repeats them (uploads, options, Run, downloads) without the browser.
 
 ---
 
-## Way 1: one command in Terminal (recommended)
+## Quickest: a settings file (set up once, then one short command)
+
+```
+cd ~/Downloads/retail_platform
+python ~/tools/mydbg_app.py init      # once: finds your apps, writes mydbg_app.ini here
+```
+
+Open `mydbg_app.ini` and check it. It lists the app files (the website first) and the options, each with
+a comment:
+
+```
+[apps]
+services/storefront/start_storefront.py
+jobs/reporting/monthly/report_service.py
+services/inventory/inventory_api.py
+services/pricing/engine/pricing_server.py
+
+[options]
+record = calls            # calls (fast) or everything (also every code line)
+cwd = .                   # remove the # if your code opens files like config/settings.yaml
+# out_dir = ~/mydbg_output/retail_platform
+website = storefront      # opened in the browser when everything is ready
+open_browser = yes
+check = yes
+```
+
+From then on, every time:
+
+```
+cd ~/Downloads/retail_platform
+python ~/tools/mydbg_app.py
+```
+
+It does three things for you:
+
+1. **Check-up first.** It shows the Python and Flask versions, then checks each app. Problems that will
+   certainly fail are marked `[x]` and it does not start; fix them first. Things worth a look are marked
+   `[!]` and it starts anyway.
+   ```
+   [mydbg] check-up: Python 3.10.9 (C:\Users\you\anaconda3\python.exe)
+              flask 3.1.3
+              werkzeug 3.1.9
+      [ok] storefront (services/storefront/start_storefront.py)
+      [!] inventory: reads 'config/settings.yaml', which exists in ... but not in its own folder: add --cwd .
+      [x] engine: port 5302 is already in use - is this app still running in Spyder?
+   ```
+   It catches: a port already in use (the app is still running in Spyder), two apps on the same port,
+   `flask` missing or an import that fails (the wrong Python environment), a syntax error, and data files
+   opened by a relative path that won't be found (fix: `cwd = .`).
+   To run only the check-up: `python ~/tools/mydbg_app.py check`.
+2. **Opens the website** when every app is ready, and prints each app's address:
+   ```
+   [mydbg] ready:
+      storefront         http://127.0.0.1:5301
+      ...
+   ```
+3. When you press **Ctrl+C**, it writes the reports plus **`mydbg_traces/index.html`**, one page that
+   links every app's report (with the number of calls saved) and every session run, and it opens that page.
+
+Anything you type on the command line wins over the file, for example
+`python ~/tools/mydbg_app.py --calls-only --no-open`. `--no-check` skips the check-up, `--no-open` opens
+nothing, and `--settings other.ini` uses another file. Run it from the project folder or any folder below
+it; it looks upward for `mydbg_app.ini`.
+
+The ways below do the same without a settings file.
+
+---
+
+## Way 1: one command in Terminal, naming the apps
 
 **1. Start all apps, each recorded.** In Terminal, go to your project folder, then tell mydbg_app which
 apps to start. Pick one of these three ways:
