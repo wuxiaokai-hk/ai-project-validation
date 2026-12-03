@@ -1902,7 +1902,16 @@ def _record_apps(a):
             code_dir = os.path.abspath(x); i += 1
         else:
             sys.exit(f"[mydbg] unexpected argument: {x}")
-    if not code_dir or not os.path.isdir(code_dir):
+    if code_dir and not os.path.isdir(code_dir):
+        here = os.getcwd()
+        subs = [d for d in sorted(os.listdir(here)) if os.path.isdir(d) and not d.startswith(".")][:12]
+        sys.exit(f"[mydbg] can't find the folder '{os.path.relpath(code_dir, here)}'\n"
+                 f"        looked for: {code_dir}\n"
+                 f"        you are in: {here}\n"
+                 f"        folders here: {', '.join(subs) or '(none)'}\n"
+                 f"        Go to your project folder first (cd ...), or give the full path to the code folder, e.g.\n"
+                 f"        python mydbg_app.py \"/Users/you/Downloads/my project/code\"")
+    if not code_dir:
         sys.exit("[mydbg] usage: python mydbg_app.py CODE_FOLDER [--session NAME] [--only a,b] [--app-file app.py] "
                  "[--out-dir DIR] [--all | --calls-only | --detail A,B]")
     apps = []
