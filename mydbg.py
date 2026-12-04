@@ -549,14 +549,22 @@ def _dump_value(v):
         return cloudpickle.dumps(v, protocol=pickle.HIGHEST_PROTOCOL)
     except Exception:
         pass
+    why = ""
     try:                                   # an object holding e.g. a connection: save what can be saved
         part = _partial(v)
         if part is not None:
             return pickle.dumps(part, protocol=pickle.HIGHEST_PROTOCOL)
-    except Exception:
-        pass
+        cls = type(v)
+        if not isinstance(getattr(v, "__dict__", None), dict):
+            why = f"; {cls.__name__} has no attributes to save one by one"
+        else:
+            why = (f"; its class {cls.__qualname__} can't be found by name later"
+                   + (" (it is defined inside a function: move it to the top level of its file)"
+                      if "<locals>" in cls.__qualname__ else f" (module {cls.__module__})"))
+    except Exception as e2:
+        why = f"; saving it attribute by attribute failed too: {type(e2).__name__}: {e2}"
     ref = _code_ref(v)
-    what = f"function {ref[2]} ({os.path.basename(ref[0])}:{ref[1]})" if ref else _short(v, 80)
+    what = f"function {ref[2]} ({os.path.basename(ref[0])}:{ref[1]})" if ref else _short(v, 80) + why
     return pickle.dumps(Unsaved(f"{what} - {type(err).__name__}", code=ref), protocol=pickle.HIGHEST_PROTOCOL)
 
 
@@ -731,12 +739,35 @@ class Recorder:
                          {k: self._store(v) for k, v in globs.items()},
                          {k: self._store(v) for k, v in outer.items()})
 
+    def _dump_without_big_parts(self, v):
+        """self (or another object) too big as a whole: save it without its biggest attributes."""
+        try:
+            state, total = {}, 0
+            for k, val in vars(v).items():
+                try:
+                    n = len(_dump_value(val))
+                except Exception:
+                    n = 0
+                if total + n > self.max_bytes:
+                    state[k] = Unsaved(f"self.{k} ({_short(val, 60)}, {n / 1e6:.0f} MB, over the --max-mb limit; "
+                                       f"record with a bigger --max-mb to keep it)")
+                else:
+                    state[k] = val
+                    total += n
+            return _dump_value(_Partial(type(v), state))
+        except Exception:
+            return None
+
     def _store(self, v):
         """Save one value under objects/<content hash>.pkl (identical objects are stored once)."""
         import hashlib
         b = _dump_value(v)
+        if len(b) > self.max_bytes and isinstance(getattr(v, "__dict__", None), dict) \
+                and not isinstance(v, (type, types.ModuleType)):
+            b = self._dump_without_big_parts(v) or b       # e.g. self holding a huge table: keep the rest
         if len(b) > self.max_bytes:
-            b = pickle.dumps(Unsaved(f"{_short(v, 80)} ({len(b) / 1e6:.0f} MB > --max-mb)"))
+            b = pickle.dumps(Unsaved(f"{_short(v, 80)} ({len(b) / 1e6:.0f} MB, more than the {self.max_bytes / 1e6:.0f} "
+                                     f"MB limit: record with a bigger --max-mb, e.g. --max-mb 2000)"))
         h = hashlib.blake2b(b, digest_size=16).hexdigest()
         if h not in self.stored:
             with open(os.path.join(self.obj_dir, h + ".pkl"), "wb") as f:
