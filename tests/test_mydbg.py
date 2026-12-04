@@ -507,3 +507,27 @@ def test_reports_index_links_every_report_and_session(tmp_path):
     page = open(mydbg._write_reports_index(str(tmp_path))).read()
     assert "href='shop.html'" in page and "href='runs/holiday/shop.html'" in page
     assert "Session: holiday" in page and "<td>2</td>" in page
+
+
+def test_an_object_holding_a_connection_is_saved_except_the_connection(tmp_path, monkeypatch):
+    (tmp_path / "model.py").write_text(
+        "import sqlite3, threading\n\nclass Engine:\n    def __init__(self):\n        self.rate = 0.05\n"
+        "        self.lock = threading.Lock()\n        self.conn = sqlite3.connect(':memory:')\n\n"
+        "    def price(self, x):\n        return x * (1 + self.rate)\n\n"
+        "    def lookup(self, x):\n        return self.conn.execute('select ?', (x,)).fetchone()[0]\n\n"
+        "e = Engine()\nprint(e.price(100), e.lookup(7))\n")
+    subprocess.run([sys.executable, MYDBG, "record", "--calls-only", "model.py"], cwd=tmp_path, check=True,
+                   capture_output=True)
+    monkeypatch.chdir(tmp_path)
+    import sqlite3
+    import mydbg
+    price, lookup = mydbg.load_call(2), mydbg.load_call(3)
+    assert price.check()                                   # self was saved without its lock and connection
+    s = price.inputs["self"]
+    s.rate = 0.10
+    assert abs(price.rerun(self=s) - 110) < 1e-9           # self=... changes the object
+    with pytest.raises(mydbg.NotSaved, match="self.conn"):
+        lookup.rerun()                                     # says clearly what is missing
+    s = lookup.inputs["self"]
+    s.conn = sqlite3.connect(":memory:")
+    assert lookup.rerun(self=s) == 7

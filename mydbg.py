@@ -376,6 +376,72 @@ class Unsaved:
     def __repr__(self):
         return f"<not saved: {self.text}>"
 
+    def __getattr__(self, name):                 # used during replay: say clearly what is missing
+        if name.startswith("__"):
+            raise AttributeError(name)
+        raise NotSaved(f"{self.text} was not saved, so .{name} can't be used in replay. "
+                       f"Set it first, e.g.  s = c.inputs['self'];  s.<that attribute> = ...;  c.rerun(self=s)")
+
+    def __call__(self, *a, **k):
+        raise NotSaved(f"{self.text} was not saved, so it can't be called in replay. Pass it yourself in rerun(...)")
+
+
+class NotSaved(AttributeError):
+    """A replayed call used a value that could not be saved during the recording."""
+
+
+class _Partial:
+    """An object that could not be pickled as a whole (e.g. it holds a DB connection, a lock or a Flask app):
+    saved attribute by attribute; the attributes that can't be saved become Unsaved."""
+
+    def __init__(self, cls, state):
+        self.cls, self.state = cls, state
+
+    def __reduce__(self):
+        return _restore_partial, (self.cls, self.state)
+
+
+def _restore_partial(cls, state):
+    obj = cls.__new__(cls)
+    try:
+        obj.__dict__.update(state)
+    except Exception:
+        for k, v in state.items():
+            try:
+                object.__setattr__(obj, k, v)
+            except Exception:
+                pass
+    return obj
+
+
+def _partial(v, depth=0, path="self"):
+    """_Partial for an object with attributes, or None."""
+    if depth > 3 or isinstance(v, (type, types.ModuleType, types.FunctionType, types.MethodType,
+                                   types.BuiltinFunctionType)) or not isinstance(getattr(v, "__dict__", None), dict):
+        return None
+    cls = type(v)
+    try:
+        pickle.dumps(cls, protocol=pickle.HIGHEST_PROTOCOL)              # the class itself can be found again
+    except Exception:
+        return None
+    state = {}
+    for k, val in list(vars(v).items()):
+        try:
+            pickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
+            state[k] = val
+        except Exception as e:
+            sub = _partial(val, depth + 1, f"{path}.{k}")
+            if sub is not None:
+                try:
+                    pickle.dumps(sub, protocol=pickle.HIGHEST_PROTOCOL)
+                    state[k] = sub
+                    continue
+                except Exception:
+                    pass
+            ref = _code_ref(val)
+            state[k] = Unsaved(f"{path}.{k} ({_short(val, 60)}, {type(e).__name__})", code=ref)
+    return _Partial(cls, state)
+
 
 def _dumps_dict(d):
     """Pickle a {name: value} dict NOW (snapshot); unpicklable items become Unsaved."""
@@ -481,6 +547,12 @@ def _dump_value(v):
     try:                                   # lambdas / nested functions: cloudpickle can save them, if installed
         import cloudpickle
         return cloudpickle.dumps(v, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        pass
+    try:                                   # an object holding e.g. a connection: save what can be saved
+        part = _partial(v)
+        if part is not None:
+            return pickle.dumps(part, protocol=pickle.HIGHEST_PROTOCOL)
     except Exception:
         pass
     ref = _code_ref(v)
@@ -1384,17 +1456,19 @@ class Call:
                 else:
                     g[k] = v
 
-    def rerun(self, _globals=None, _request=None, **changes):
+    def rerun(_call, _globals=None, _request=None, **changes):
         """Run the function again on the saved inputs (and saved globals).
         Change inputs by name: rerun(lags=5).  Change globals: rerun(_globals={"SCENARIO": {...}}).
         For a call that handled a web request (a Flask route), change what the browser sent:
         rerun(_request={"scenario": "upside"})."""
+        self = _call                    # so that self=... can be passed as an input to change
         fn = self.func
         args, kwargs = self._args(changes)
         return self._with_globals(fn, lambda: self._in_request(lambda: fn(*args, **kwargs), _request), _globals)
 
-    def debug(self, _globals=None, _request=None, **changes):
+    def debug(_call, _globals=None, _request=None, **changes):
         """Step through the function in pdb (library code skipped) with the saved inputs."""
+        self = _call                    # so that self=... can be passed as an input to change
         fn = self.func
         args, kwargs = self._args(changes)
         dbg = ProjectPdb(self.meta["root"])
@@ -1402,8 +1476,9 @@ class Call:
         return self._with_globals(fn, lambda: self._in_request(lambda: dbg.runcall(fn, *args, **kwargs),
                                                                _request), _globals)
 
-    def check(self, _globals=None, **changes):
+    def check(_call, _globals=None, **changes):
         """Rerun and compare with the saved output. Returns True / False and prints the difference."""
+        self = _call                    # so that self=... can be passed as an input to change
         if self.raised:
             try:
                 self.rerun(_globals, **changes)
