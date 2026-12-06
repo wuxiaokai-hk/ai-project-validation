@@ -732,12 +732,29 @@ class Recorder:
             "names": list(names), "parent": node.parent_cid,
             "web_request": {k: v for k, v in req.items() if k != "body_preview"} if req else None,
             "python": sys.version.split()[0],
+            "sys_path": self._project_paths(), "cwd": os.getcwd(),
             # where each function input is defined, so replay can stand in for it if it can't be loaded
             "refs": {k: r for k, r in ((k, _code_ref(v)) for k, v in inputs.items()) if r},
         }
         node.in_bytes = ({k: self._store(v) for k, v in inputs.items()},
                          {k: self._store(v) for k, v in globs.items()},
                          {k: self._store(v) for k, v in outer.items()})
+
+    def _project_paths(self):
+        """The folders on sys.path during the recording that hold your code (not Python's own or installed
+        packages), so replay can import e.g. app.service.x the same way."""
+        key = tuple(sys.path)
+        if getattr(self, "_paths_key", None) != key:
+            skip = {os.path.abspath(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix)}
+            out = []
+            for p in sys.path:
+                ap = os.path.abspath(p or os.getcwd())
+                if not os.path.isdir(ap) or "site-packages" in ap or "dist-packages" in ap \
+                        or any(ap == k or ap.startswith(k + os.sep) for k in skip) or ap in out:
+                    continue
+                out.append(ap)
+            self._paths_key, self._paths = key, out
+        return self._paths
 
     def _dump_without_big_parts(self, v):
         """self (or another object) too big as a whole: save it without its biggest attributes."""
@@ -1240,6 +1257,25 @@ def _find_code(file, line, name, qualname=None):
                        f"{len(found)} functions with that name. Was the file edited since recording?")
 
 
+def _import_paths(m):
+    """Folders to put on sys.path so the recorded code imports as it did during the recording."""
+    paths = [m["root"], os.path.dirname(m["file"]), m.get("script") and os.path.dirname(m["script"])]
+    mod = m.get("module") or ""
+    if mod and mod != "__main__" and "." in mod:          # app.service.x in C:/proj/app/service/x.py -> C:/proj
+        base = os.path.dirname(m["file"])
+        if os.path.basename(m["file"]) == "__init__.py":
+            base = os.path.dirname(base)
+        for _ in range(mod.count(".")):
+            base = os.path.dirname(base)
+        paths.append(base)
+    paths += [m.get("cwd")] + list(m.get("sys_path") or [])
+    out = []
+    for p in paths:
+        if p and os.path.isdir(p) and p not in out:
+            out.append(p)
+    return out[::-1]                                       # inserted one by one at the front: keep order
+
+
 class Call:
     """One saved call of one of your functions. See module docstring."""
 
@@ -1251,8 +1287,8 @@ class Call:
         self.meta = m = d["meta"]
         self._raw = d
         self._io = io
-        for p in (m["root"], os.path.dirname(m["file"]), m.get("script") and os.path.dirname(m["script"])):
-            if p and p not in sys.path:
+        for p in _import_paths(m):
+            if p not in sys.path:
                 sys.path.insert(0, p)
         self.id, self.name, self.qualname = m["id"], m["name"], m["qualname"]
         self.file, self.line, self.raised, self.ms = m["file"], m["line"], m["raised"], m["ms"]
@@ -1294,7 +1330,12 @@ class Call:
         except Exception as e:
             # e.g. a function saved by cloudpickle under another Python version
             # ("code expected at most 16 arguments, got 18"), or a class that no longer exists
-            return Unsaved(f"could not be loaded here - {type(e).__name__}: {e}.{self._version_hint()}",
+            hint = self._version_hint()
+            if isinstance(e, ModuleNotFoundError):
+                hint += (f" Python can't find that module from here: run Python from your project folder (the one "
+                         f"that contains the folder '{(e.name or '').split('.')[0]}'), or add it first: "
+                         f"import sys; sys.path.insert(0, r'<that folder>').")
+            return Unsaved(f"could not be loaded here - {type(e).__name__}: {e}.{hint}",
                            code=(self.meta.get("refs") or {}).get(name))
 
     def _load(self, key):

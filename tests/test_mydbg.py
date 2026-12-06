@@ -531,3 +531,25 @@ def test_an_object_holding_a_connection_is_saved_except_the_connection(tmp_path,
     s = lookup.inputs["self"]
     s.conn = sqlite3.connect(":memory:")
     assert lookup.rerun(self=s) == 7
+
+
+def test_replay_finds_project_packages_from_any_folder(tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    for d in ("app", "app/service", "app/web"):
+        (proj / d).mkdir(parents=True)
+        (proj / d / "__init__.py").write_text("")
+    (proj / "app/service/semantic_layer.py").write_text(
+        "import threading\nclass Layer:\n    def __init__(self):\n        self.k = 3\n"
+        "        self.lock = threading.Lock()\n    def run(self, x):\n        return x * self.k\n")
+    (proj / "app/web/start.py").write_text(
+        "import sys, os\nsys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))\n"
+        "from app.service.semantic_layer import Layer\nprint(Layer().run(5))\n")
+    subprocess.run([sys.executable, MYDBG, "record", "--calls-only", "--root", "app", "app/web/start.py"],
+                   cwd=proj, check=True, capture_output=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)                           # replay from another folder: app.* must still import
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    import mydbg
+    c = mydbg.load_call(2, folder=str(proj / "trace_calls"))
+    assert c.inputs["self"].k == 3 and c.check()
