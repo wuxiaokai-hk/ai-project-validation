@@ -1536,7 +1536,24 @@ class Call:
         self = _call                    # so that self=... can be passed as an input to change
         fn = self.func
         args, kwargs = self._args(changes)
-        return self._with_globals(fn, lambda: self._in_request(lambda: fn(*args, **kwargs), _request), _globals)
+        return self._in_folder(lambda: self._with_globals(
+            fn, lambda: self._in_request(lambda: fn(*args, **kwargs), _request), _globals))
+
+    def _in_folder(self, run):
+        """Run in the folder the program ran in during the recording, so files it opens by a relative path
+        (logs, data, settings, a database) are found wherever you replay from - e.g. with the reports kept
+        outside the project. Set mydbg.REPLAY_IN_RECORDED_FOLDER = False to stay where you are."""
+        where = self.meta.get("cwd")
+        if not REPLAY_IN_RECORDED_FOLDER or not where or not os.path.isdir(where):
+            return run()
+        here = os.getcwd()
+        if os.path.abspath(here) == os.path.abspath(where):
+            return run()
+        os.chdir(where)
+        try:
+            return run()
+        finally:
+            os.chdir(here)
 
     def debug(_call, _globals=None, _request=None, **changes):
         """Step through the function in pdb (library code skipped) with the saved inputs."""
@@ -1545,8 +1562,8 @@ class Call:
         args, kwargs = self._args(changes)
         dbg = ProjectPdb(self.meta["root"])
         print(_BANNER)
-        return self._with_globals(fn, lambda: self._in_request(lambda: dbg.runcall(fn, *args, **kwargs),
-                                                               _request), _globals)
+        return self._in_folder(lambda: self._with_globals(
+            fn, lambda: self._in_request(lambda: dbg.runcall(fn, *args, **kwargs), _request), _globals))
 
     def check(_call, _globals=None, **changes):
         """Rerun and compare with the saved output. Returns True / False and prints the difference."""
@@ -1574,6 +1591,7 @@ class Call:
 
 
 _MISSING = object()
+REPLAY_IN_RECORDED_FOLDER = True        # rerun / check / debug run in the folder the recording ran in
 _NOTE = ("(If you did not change anything: the function also depends on something that is not saved -\n"
          " e.g. files it reads, sys.argv, random numbers without a seed, the current date, or code you edited since.)")
 
