@@ -1339,6 +1339,10 @@ class Call:
                            code=(self.meta.get("refs") or {}).get(name))
 
     def _load(self, key):
+        # loading can import your modules, and a module may open e.g. a log file by a relative path on import
+        return self._in_folder(lambda: self._load_here(key))
+
+    def _load_here(self, key):
         """Fresh copies every time: {name: value} (for "output": {"output": value})."""
         if key not in self._raw:
             return {}                                          # e.g. "closure" in files from older versions
@@ -1357,6 +1361,9 @@ class Call:
     def func(self):
         """The function, from your current code. Imported by name when possible; a nested function,
         lambda or decorated function is rebuilt from its source file instead."""
+        return self._in_folder(self._func_here)
+
+    def _func_here(self):
         m = self.meta
         mod = self._module()
         if "<locals>" not in m["qualname"]:
