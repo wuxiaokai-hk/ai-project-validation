@@ -553,3 +553,21 @@ def test_replay_finds_project_packages_from_any_folder(tmp_path, monkeypatch):
     import mydbg
     c = mydbg.load_call(2, folder=str(proj / "trace_calls"))
     assert c.inputs["self"].k == 3 and c.check()
+
+
+def test_replay_runs_in_the_recorded_folder_so_relative_files_are_found(tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "app.log").write_text("hello")
+    (proj / "job.py").write_text("def read_log(n):\n    return open('app.log').read()[:n]\n\nprint(read_log(3))\n")
+    traces = tmp_path / "reports_elsewhere"
+    subprocess.run([sys.executable, MYDBG, "record", "--calls-only", "job.py"], cwd=proj, check=True,
+                   capture_output=True, env={**os.environ, "MYDBG_OUT_DIR": str(traces)})
+    folder = next(p for p in [traces / "trace_calls", proj / "trace_calls"] if p.exists())
+    monkeypatch.chdir(tmp_path)                            # replay from somewhere else
+    import mydbg
+    import csv
+    row = next(r for r in csv.DictReader(open(folder / "index.csv")) if r["function"].endswith("read_log"))
+    c = mydbg.load_call(int(row["id"]), folder=str(folder))
+    assert c.check() and c.rerun(n=5) == "hello"
+    assert os.getcwd() == str(tmp_path)                    # and you are back where you were
