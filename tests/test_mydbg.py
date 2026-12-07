@@ -571,3 +571,27 @@ def test_replay_runs_in_the_recorded_folder_so_relative_files_are_found(tmp_path
     c = mydbg.load_call(int(row["id"]), folder=str(folder))
     assert c.check() and c.rerun(n=5) == "hello"
     assert os.getcwd() == str(tmp_path)                    # and you are back where you were
+
+
+def test_a_module_that_opens_a_log_by_relative_path_on_import_loads_from_anywhere(tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    (proj / "app" / "logs").mkdir(parents=True)
+    (proj / "app" / "__init__.py").write_text("")
+    (proj / "app" / "layer.py").write_text(
+        "import logging, threading\nlog = logging.getLogger('layer')\n"
+        "log.addHandler(logging.FileHandler('app/logs/layer.log'))\n\n"
+        "class Layer:\n    def __init__(self):\n        self.k = 2\n        self.lock = threading.Lock()\n\n"
+        "    def run(self, x):\n        log.warning('run %s', x)\n        return x * self.k\n")
+    (proj / "main.py").write_text("from app.layer import Layer\nprint(Layer().run(4))\n")
+    subprocess.run([sys.executable, MYDBG, "record", "--calls-only", "main.py"], cwd=proj, check=True,
+                   capture_output=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    for m in [m for m in sys.modules if m == "app" or m.startswith("app.")]:
+        monkeypatch.delitem(sys.modules, m)
+    import csv
+    import mydbg
+    folder = proj / "trace_calls"
+    row = next(r for r in csv.DictReader(open(folder / "index.csv")) if r["function"].endswith("run"))
+    c = mydbg.load_call(int(row["id"]), folder=str(folder))
+    assert c.inputs["self"].k == 2 and c.check()
