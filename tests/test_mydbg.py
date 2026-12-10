@@ -595,3 +595,28 @@ def test_a_module_that_opens_a_log_by_relative_path_on_import_loads_from_anywher
     row = next(r for r in csv.DictReader(open(folder / "index.csv")) if r["function"].endswith("run"))
     c = mydbg.load_call(int(row["id"]), folder=str(folder))
     assert c.inputs["self"].k == 2 and c.check()
+
+
+def test_package_app_with_an_app_py_inside_imports_the_package(tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    (proj / "app").mkdir(parents=True)
+    (proj / "app" / "__init__.py").write_text("")
+    (proj / "app" / "config.py").write_text("RATE = 3\n")
+    (proj / "app" / "model.py").write_text(
+        "import threading\nfrom app.config import RATE\n\nclass Model:\n    def __init__(self):\n"
+        "        self.lock = threading.Lock()\n        self.r = RATE\n\n    def run(self, x):\n        return x * self.r\n")
+    (proj / "app" / "app.py").write_text(
+        "import sys, os\nsys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))\n"
+        "from app.model import Model\nprint(Model().run(2))\n")
+    subprocess.run([sys.executable, MYDBG, "record", "--calls-only", "--root", "app", "app/app.py"], cwd=proj,
+                   check=True, capture_output=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    for m in [m for m in sys.modules if m == "app" or m.startswith("app.")]:
+        monkeypatch.delitem(sys.modules, m)
+    import csv
+    import mydbg
+    folder = proj / "trace_calls"
+    row = next(r for r in csv.DictReader(open(folder / "index.csv")) if r["function"].endswith("run"))
+    c = mydbg.load_call(int(row["id"]), folder=str(folder))
+    assert c.inputs["self"].r == 3 and c.check()
