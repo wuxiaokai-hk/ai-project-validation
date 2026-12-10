@@ -1258,8 +1258,10 @@ def _find_code(file, line, name, qualname=None):
 
 
 def _import_paths(m):
-    """Folders to put on sys.path so the recorded code imports as it did during the recording."""
-    paths = [m["root"], os.path.dirname(m["file"]), m.get("script") and os.path.dirname(m["script"])]
+    """Folders to put on sys.path so the recorded code imports as it did during the recording.
+    The order matters: a folder like project/app (which may hold an app.py) must not come before
+    project/ when the code imports the package app."""
+    paths = list(m.get("sys_path") or [])                  # first: exactly as during the recording
     mod = m.get("module") or ""
     if mod and mod != "__main__" and "." in mod:          # app.service.x in C:/proj/app/service/x.py -> C:/proj
         base = os.path.dirname(m["file"])
@@ -1268,12 +1270,22 @@ def _import_paths(m):
         for _ in range(mod.count(".")):
             base = os.path.dirname(base)
         paths.append(base)
-    paths += [m.get("cwd")] + list(m.get("sys_path") or [])
+    paths += [m.get("cwd"), m["root"], os.path.dirname(m["file"]), m.get("script") and os.path.dirname(m["script"])]
     out = []
     for p in paths:
         if p and os.path.isdir(p) and p not in out:
             out.append(p)
     return out[::-1]                                       # inserted one by one at the front: keep order
+
+
+def _forget_wrong_packages(m):
+    """If e.g. 'app' was already imported as a file app.py while the recording used the package app/,
+    forget it so the next import finds the package."""
+    mod = (m.get("module") or "").split(".")[0]
+    loaded = sys.modules.get(mod)
+    if mod and loaded is not None and "." in (m.get("module") or "") and not hasattr(loaded, "__path__"):
+        for k in [k for k in sys.modules if k == mod or k.startswith(mod + ".")]:
+            del sys.modules[k]
 
 
 class Call:
@@ -1288,8 +1300,10 @@ class Call:
         self._raw = d
         self._io = io
         for p in _import_paths(m):
-            if p not in sys.path:
-                sys.path.insert(0, p)
+            while p in sys.path:
+                sys.path.remove(p)
+            sys.path.insert(0, p)
+        _forget_wrong_packages(m)
         self.id, self.name, self.qualname = m["id"], m["name"], m["qualname"]
         self.file, self.line, self.raised, self.ms = m["file"], m["line"], m["raised"], m["ms"]
         self._cache = {}
