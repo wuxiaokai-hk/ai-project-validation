@@ -91,16 +91,22 @@ _CO_GENLIKE = 0x20 | 0x80 | 0x200          # generator / coroutine / async gener
 
 
 class _Filter:
-    def __init__(self, root):
-        self.root = os.path.abspath(root) + os.sep
+    def __init__(self, root, also=()):
+        # normcase: on Windows the same file can show up as C:\Users\... and c:\users\...
+        self.root = os.path.normcase(os.path.abspath(root)).rstrip(os.sep) + os.sep
+        self.also = {os.path.normcase(os.path.abspath(f)) for f in also if f}
         self._cache = {}
 
     def __call__(self, filename):
         r = self._cache.get(filename)
         if r is None:
-            f = os.path.abspath(filename)
-            if filename.startswith("<") or f == _THIS or not f.startswith(self.root):
-                r = False                          # <frozen ...>, <string>, outside root
+            f = os.path.normcase(os.path.abspath(filename))
+            if filename.startswith("<") or f == os.path.normcase(_THIS):
+                r = False                          # <frozen ...>, <string>
+            elif f in self.also:
+                r = True                           # e.g. the file of the function you replay
+            elif not f.startswith(self.root):
+                r = False                          # outside root
             else:
                 rel = os.sep + f[len(self.root):]
                 r = not any(x in rel for x in _EXCLUDE)
@@ -144,9 +150,9 @@ class ProjectPdb(pdb.Pdb):
     """pdb that only ever stops in files under `root`, with extra commands:
     fin (finish function), loop (finish loop), to N, n N, v (variables), watch x."""
 
-    def __init__(self, root, **kw):
+    def __init__(self, root, also=(), **kw):
         super().__init__(**kw)
-        self._mine = _Filter(root)
+        self._mine = _Filter(root, also)
         self._finish_frame = None
         self._count, self._count_frame = 0, None
         self._watch, self._watch_frame, self._watching = {}, None, False
@@ -1628,7 +1634,11 @@ class Call:
         self = _call                    # so that self=... can be passed as an input to change
         fn = self.func
         args, kwargs = self._args(changes)
-        dbg = ProjectPdb(self.meta["root"])
+        here = getattr(getattr(fn, "__code__", None), "co_filename", None)
+        dbg = ProjectPdb(self.meta["root"], also=[here, self.meta.get("file")])   # always stop in this function
+        if here and os.path.normcase(os.path.abspath(here)) != os.path.normcase(os.path.abspath(self.meta["file"])):
+            print(f"[mydbg] note: the function now comes from {here}\n"
+                  f"        (recorded from {self.meta['file']}) - another copy of your code?")
         print(_BANNER)
         return self._in_folder(lambda: self._with_globals(
             fn, lambda: self._in_request(lambda: dbg.runcall(fn, *args, **kwargs), _request), _globals))
