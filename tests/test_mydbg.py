@@ -620,3 +620,24 @@ def test_package_app_with_an_app_py_inside_imports_the_package(tmp_path, monkeyp
     row = next(r for r in csv.DictReader(open(folder / "index.csv")) if r["function"].endswith("run"))
     c = mydbg.load_call(int(row["id"]), folder=str(folder))
     assert c.inputs["self"].r == 3 and c.check()
+
+
+def test_one_attribute_that_cannot_be_loaded_does_not_lose_the_whole_object(tmp_path, monkeypatch):
+    (tmp_path / "helpers.py").write_text("def escape(s):\n    return s\n")
+    (tmp_path / "model.py").write_text(
+        "import helpers\n\nclass Report:\n    def __init__(self):\n        self.rate = 3\n"
+        "        self.fmt = helpers.escape\n\n    def total(self, x):\n        return x * self.rate\n\n"
+        "print(Report().total(2))\n")
+    subprocess.run([sys.executable, MYDBG, "record", "--calls-only", "model.py"], cwd=tmp_path, check=True,
+                   capture_output=True)
+    (tmp_path / "helpers.py").write_text("def escape_html(s):\n    return s\n")    # renamed since
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.delitem(sys.modules, "helpers", raising=False)
+    import csv
+    import mydbg
+    row = next(r for r in csv.DictReader(open(tmp_path / "trace_calls" / "index.csv")) if r["function"].endswith("total"))
+    c = mydbg.load_call(int(row["id"]), folder=str(tmp_path / "trace_calls"))
+    s = c.inputs["self"]
+    assert s.rate == 3 and isinstance(s.fmt, mydbg.Unsaved) and "escape" in s.fmt.text
+    assert c.check()
