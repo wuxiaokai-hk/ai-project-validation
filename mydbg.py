@@ -436,6 +436,67 @@ def _restore_partial_blobs(cls, blobs):
     return _restore_partial(cls, state)
 
 
+class _JinjaEnv:
+    """A Jinja2 Environment can't be pickled (it holds functions such as escape and a compiled-template cache).
+    Saved as a recipe instead: its loader folders and options; rebuilt when replaying."""
+
+    def __init__(self, env):
+        loader = env.loader
+        self.loader = None
+        if loader is not None and type(loader).__name__ == "FileSystemLoader":
+            self.loader = ("fs", [os.path.abspath(p) for p in loader.searchpath], getattr(loader, "encoding", "utf-8"))
+        elif loader is not None and type(loader).__name__ == "PackageLoader":
+            self.loader = ("pkg", loader.package_name, getattr(loader, "package_path", "templates"))
+        ae = env.autoescape
+        self.opts = {"autoescape": ae if isinstance(ae, bool) else True}
+        for k in ("trim_blocks", "lstrip_blocks", "keep_trailing_newline", "block_start_string", "block_end_string",
+                  "variable_start_string", "variable_end_string", "comment_start_string", "comment_end_string",
+                  "line_statement_prefix", "line_comment_prefix", "newline_sequence", "optimized", "cache_size"):
+            if hasattr(env, k):
+                self.opts[k] = getattr(env, k)
+        self.extras = {}
+        for kind in ("filters", "globals", "tests"):
+            base = __import__("jinja2").Environment()
+            d = {}
+            for k, f in getattr(env, kind).items():
+                if k in getattr(base, kind) and getattr(base, kind)[k] is f:
+                    continue                                    # Jinja's own
+                try:
+                    pickle.dumps(f, protocol=pickle.HIGHEST_PROTOCOL)
+                    d[k] = f
+                except Exception:
+                    pass
+            self.extras[kind] = d
+
+    def __reduce__(self):
+        return _restore_jinja_env, (self.loader, self.opts, self.extras)
+
+
+def _restore_jinja_env(loader, opts, extras):
+    import jinja2
+    if loader and loader[0] == "fs":
+        ld = jinja2.FileSystemLoader(loader[1], encoding=loader[2])
+    elif loader and loader[0] == "pkg":
+        ld = jinja2.PackageLoader(loader[1], loader[2])
+    else:
+        ld = None
+    env = jinja2.Environment(loader=ld, **opts)
+    for kind, d in (extras or {}).items():
+        getattr(env, kind).update(d)
+    return env
+
+
+def _special(val):
+    """A value that can't be pickled but can be rebuilt from a recipe, or None."""
+    if type(val).__module__.startswith("jinja2") and type(val).__name__ in ("Environment", "SandboxedEnvironment") \
+            or any(c.__module__.startswith("jinja2") and c.__name__ == "Environment" for c in type(val).__mro__):
+        try:
+            return _JinjaEnv(val)
+        except Exception:
+            return None
+    return None
+
+
 def _partial(v, depth=0, path="self"):
     """_Partial for an object with attributes, or None."""
     if depth > 3 or isinstance(v, (type, types.ModuleType, types.FunctionType, types.MethodType,
@@ -448,11 +509,20 @@ def _partial(v, depth=0, path="self"):
         return None
     blobs = {}
     for k, val in list(vars(v).items()):
+        err = None
         try:
-            blobs[k] = pickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
-            continue
+            if _special(val) is None:
+                blobs[k] = pickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
+                continue
         except Exception as e:
             err = e
+        sp = _special(val)                                    # e.g. a Jinja2 Environment: save how to rebuild it
+        if sp is not None:
+            try:
+                blobs[k] = pickle.dumps(sp, protocol=pickle.HIGHEST_PROTOCOL)
+                continue
+            except Exception:
+                pass
         try:
             import cloudpickle                                # lambdas / nested functions, if installed
             blobs[k] = cloudpickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
@@ -466,7 +536,8 @@ def _partial(v, depth=0, path="self"):
                 continue
             except Exception:
                 pass
-        blobs[k] = pickle.dumps(Unsaved(f"{path}.{k} ({_short(val, 60)}, {type(err).__name__})", code=_code_ref(val)),
+        blobs[k] = pickle.dumps(Unsaved(f"{path}.{k} ({_short(val, 60)}, {type(err).__name__ if err else 'not saved'})",
+                                        code=_code_ref(val)),
                                 protocol=pickle.HIGHEST_PROTOCOL)
     return _Partial(cls, blobs)
 
