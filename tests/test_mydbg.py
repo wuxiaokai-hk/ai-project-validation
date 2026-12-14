@@ -641,3 +641,28 @@ def test_one_attribute_that_cannot_be_loaded_does_not_lose_the_whole_object(tmp_
     s = c.inputs["self"]
     assert s.rate == 3 and isinstance(s.fmt, mydbg.Unsaved) and "escape" in s.fmt.text
     assert c.check()
+
+
+def test_a_jinja_environment_on_self_is_rebuilt_for_replay(tmp_path, monkeypatch):
+    pytest.importorskip("jinja2")
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "hi.html").write_text("Hello {{ name|shout }} <{{ x }}>")
+    (tmp_path / "web.py").write_text(
+        "import jinja2, threading\n\ndef shout(s):\n    return s.upper()\n\nclass Page:\n    def __init__(self):\n"
+        "        self.lock = threading.Lock()\n"
+        "        self.jinja_env = jinja2.Environment(loader=jinja2.FileSystemLoader('templates'), autoescape=True)\n"
+        "        self.jinja_env.filters['shout'] = shout\n\n    def render(self, name):\n"
+        "        return self.jinja_env.get_template('hi.html').render(name=name, x='<b>')\n\n"
+        "print(Page().render('ann'))\n")
+    subprocess.run([sys.executable, MYDBG, "record", "--calls-only", "web.py"], cwd=tmp_path, check=True,
+                   capture_output=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    import csv
+    import mydbg
+    folder = tmp_path / "trace_calls"
+    row = next(r for r in csv.DictReader(open(folder / "index.csv")) if r["function"].endswith("render"))
+    c = mydbg.load_call(int(row["id"]), folder=str(folder))
+    assert c.rerun() == "Hello ANN <&lt;b&gt;>" and c.check()
