@@ -391,17 +391,21 @@ class NotSaved(AttributeError):
 
 
 class _Partial:
-    """An object that could not be pickled as a whole (e.g. it holds a DB connection, a lock or a Flask app):
-    saved attribute by attribute; the attributes that can't be saved become Unsaved."""
+    """An object saved attribute by attribute, each attribute in its own pickle: an attribute that can't be
+    saved (a DB connection, a lock) or can't be loaded later (e.g. a function that no longer exists, or a
+    package version that differs) is missing on its own, the rest of the object still loads."""
 
-    def __init__(self, cls, state):
-        self.cls, self.state = cls, state
+    def __init__(self, cls, blobs):
+        self.cls, self.blobs = cls, blobs
 
     def __reduce__(self):
-        return _restore_partial, (self.cls, self.state)
+        return _restore_partial_blobs, (self.cls, self.blobs)
 
 
-def _restore_partial(cls, state):
+_LOADING = threading.local()          # the call being loaded, so attributes load the same way as the rest
+
+
+def _restore_partial(cls, state):     # recordings made before attributes were saved one by one
     obj = cls.__new__(cls)
     try:
         obj.__dict__.update(state)
@@ -414,6 +418,18 @@ def _restore_partial(cls, state):
     return obj
 
 
+def _restore_partial_blobs(cls, blobs):
+    import io as _io
+    meta = getattr(_LOADING, "meta", None)
+    state = {}
+    for k, b in blobs.items():
+        try:
+            state[k] = _Unpickler(_io.BytesIO(b), meta).load() if meta is not None else pickle.loads(b)
+        except Exception as e:
+            state[k] = Unsaved(f"{cls.__name__}.{k} could not be loaded here - {type(e).__name__}: {e}")
+    return _restore_partial(cls, state)
+
+
 def _partial(v, depth=0, path="self"):
     """_Partial for an object with attributes, or None."""
     if depth > 3 or isinstance(v, (type, types.ModuleType, types.FunctionType, types.MethodType,
@@ -424,23 +440,29 @@ def _partial(v, depth=0, path="self"):
         pickle.dumps(cls, protocol=pickle.HIGHEST_PROTOCOL)              # the class itself can be found again
     except Exception:
         return None
-    state = {}
+    blobs = {}
     for k, val in list(vars(v).items()):
         try:
-            pickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
-            state[k] = val
+            blobs[k] = pickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
+            continue
         except Exception as e:
-            sub = _partial(val, depth + 1, f"{path}.{k}")
-            if sub is not None:
-                try:
-                    pickle.dumps(sub, protocol=pickle.HIGHEST_PROTOCOL)
-                    state[k] = sub
-                    continue
-                except Exception:
-                    pass
-            ref = _code_ref(val)
-            state[k] = Unsaved(f"{path}.{k} ({_short(val, 60)}, {type(e).__name__})", code=ref)
-    return _Partial(cls, state)
+            err = e
+        try:
+            import cloudpickle                                # lambdas / nested functions, if installed
+            blobs[k] = cloudpickle.dumps(val, protocol=pickle.HIGHEST_PROTOCOL)
+            continue
+        except Exception:
+            pass
+        sub = _partial(val, depth + 1, f"{path}.{k}")
+        if sub is not None:
+            try:
+                blobs[k] = pickle.dumps(sub, protocol=pickle.HIGHEST_PROTOCOL)
+                continue
+            except Exception:
+                pass
+        blobs[k] = pickle.dumps(Unsaved(f"{path}.{k} ({_short(val, 60)}, {type(err).__name__})", code=_code_ref(val)),
+                                protocol=pickle.HIGHEST_PROTOCOL)
+    return _Partial(cls, blobs)
 
 
 def _dumps_dict(d):
@@ -766,19 +788,40 @@ class Recorder:
                 except Exception:
                     n = 0
                 if total + n > self.max_bytes:
-                    state[k] = Unsaved(f"self.{k} ({_short(val, 60)}, {n / 1e6:.0f} MB, over the --max-mb limit; "
-                                       f"record with a bigger --max-mb to keep it)")
+                    state[k] = pickle.dumps(Unsaved(f"self.{k} ({_short(val, 60)}, {n / 1e6:.0f} MB, over the "
+                                                    f"--max-mb limit; record with a bigger --max-mb to keep it)"))
                 else:
-                    state[k] = val
+                    state[k] = _dump_value(val)
                     total += n
-            return _dump_value(_Partial(type(v), state))
+            return pickle.dumps(_Partial(type(v), state), protocol=pickle.HIGHEST_PROTOCOL)
         except Exception:
             return None
+
+    def _is_mine(self, v):
+        """An instance of a class defined in your project's files."""
+        cls = type(v)
+        if isinstance(v, (type, types.ModuleType, types.FunctionType, types.MethodType)) \
+                or not isinstance(getattr(v, "__dict__", None), dict) or hasattr(cls, "__slots__") \
+                or any(c.__dict__.get(n) for c in cls.__mro__[:-1] for n in ("__getstate__", "__reduce__",
+                                                                              "__reduce_ex__", "__setstate__")):
+            return False
+        mod = sys.modules.get(cls.__module__)
+        f = getattr(mod, "__file__", None)
+        return bool(f) and os.path.abspath(f).startswith(os.path.abspath(self.root).rstrip(os.sep) + os.sep)
 
     def _store(self, v):
         """Save one value under objects/<content hash>.pkl (identical objects are stored once)."""
         import hashlib
-        b = _dump_value(v)
+        b = None
+        if self._is_mine(v):          # your own class (e.g. self): attribute by attribute, so one bad part
+            try:                      # can't make the whole object unloadable
+                part = _partial(v)
+                if part is not None:
+                    b = pickle.dumps(part, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception:
+                b = None
+        if b is None:
+            b = _dump_value(v)
         if len(b) > self.max_bytes and isinstance(getattr(v, "__dict__", None), dict) \
                 and not isinstance(v, (type, types.ModuleType)):
             b = self._dump_without_big_parts(v) or b       # e.g. self holding a huge table: keep the rest
@@ -1328,7 +1371,11 @@ class Call:
 
     def _obj(self, h):
         with open(os.path.join(os.path.dirname(self.path), "objects", h + ".pkl"), "rb") as f:
-            return _Unpickler(f, self.meta).load()
+            _LOADING.meta = self.meta
+            try:
+                return _Unpickler(f, self.meta).load()
+            finally:
+                _LOADING.meta = None
 
     def _version_hint(self):
         rec = self.meta.get("python")
