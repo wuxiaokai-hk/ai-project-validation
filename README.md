@@ -24,6 +24,7 @@ functions that ran light up. Standard library only. See **[README_mymap.md](READ
 ```bash
 python mymap.py path/to/project                                 # -> _mymap/structure.html
 python mymap.py path/to/project --trace trace_calls/index.csv   # mark what ran
+python mymap.py svc_a/app.py svc_b/server.py --trace mydbg_traces # several web apps, like mydbg_app
 ```
 
 ## Quick start

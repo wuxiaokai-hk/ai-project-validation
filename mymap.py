@@ -12,6 +12,8 @@ Usage
     python mymap.py PROJECT_DIR --trace trace.txt     # mark functions that ran
     python mymap.py PROJECT_DIR --depth 6             # call-tree depth from entry points
     python mymap.py PROJECT_DIR --exclude tests docs
+    python mymap.py svc_a/app.py svc_b/pricing/server.py   # several web apps (like mydbg_app)
+    python mymap.py --apps-file my_apps.txt --trace mydbg_traces
 
 Outputs (in the output folder)
 ------------------------------
@@ -80,6 +82,18 @@ def const_str(node):
     return None
 
 
+HTTP_VERBS = {"get", "post", "put", "delete", "patch", "request", "urlopen", "Request"}
+
+
+def _url_from_concat(node):
+    """BASE + "/price" -> "{…}/price" (so the path can still be matched to a route)."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = const_str(node.left) or _url_from_concat(node.left) or "{…}"
+        right = const_str(node.right) or _url_from_concat(node.right) or "{…}"
+        return left + right
+    return None
+
+
 def first_line(doc):
     if not doc:
         return ""
@@ -141,6 +155,7 @@ class ModuleScanner(ast.NodeVisitor):
         self.env_keys = set()
         self.entry_main = False
         self.flask_apps = []
+        self.ports = []             # app.run(port=...) in this module
         self.argparse = False
         self.stack = []             # current class / function qualname parts
         self.current_func = None
@@ -203,7 +218,7 @@ class ModuleScanner(ast.NodeVisitor):
             "env": [], "globals_used": [],
             "class": ".".join([self.mod] + self.stack) if self.stack and
                      ".".join([self.mod] + self.stack) in self.classes else None,
-            "route": None,
+            "route": None, "route_path": None, "http": [],
         }
         for d in node.decorator_list:
             target = d.func if isinstance(d, ast.Call) else d
@@ -211,6 +226,7 @@ class ModuleScanner(ast.NodeVisitor):
             if dn.split(".")[-1] in ENTRY_DECOS:
                 path = const_str(d.args[0]) if isinstance(d, ast.Call) and d.args else None
                 info["route"] = f"{dn}({path!r})" if path else dn
+                info["route_path"] = path
         if info["class"]:
             self.classes[info["class"]]["methods"].append(node.name)
         self.functions[q] = info
@@ -269,6 +285,12 @@ class ModuleScanner(ast.NodeVisitor):
         short = name.split(".")[-1] if name else ""
         if name and name.endswith("ArgumentParser"):
             self.argparse = True
+        if short == "run" and name and name.split(".")[0] in self.flask_apps + ["app"]:
+            for kw in node.keywords:
+                if kw.arg == "port" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
+                    self.ports.append(kw.value.value)
+            if len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, int):
+                self.ports.append(node.args[1].value)
         if self.current_func is not None and name:
             self.current_func["raw_calls"].append((name, node.lineno))
             target = None
@@ -294,6 +316,18 @@ class ModuleScanner(ast.NodeVisitor):
                 self.current_func["reads"].append(label)
             elif short in ("get", "post", "put") and name.split(".")[0] in ("requests", "httpx", "session"):
                 (self.current_func["reads"] if short == "get" else self.current_func["writes"]).append(label)
+            # a call to another web app: requests.get("http://localhost:5001/price"), urlopen(f"{BASE}/x")
+            if short in HTTP_VERBS and (name.split(".")[0] in ("requests", "httpx", "session", "s", "client")
+                                        or "urlopen" in name or "Request" in name):
+                url = None
+                for arg in node.args[:1]:
+                    url = const_str(arg) or _url_from_concat(arg)
+                for kw in node.keywords:
+                    if kw.arg in ("url", "fullurl"):
+                        url = const_str(kw.value) or _url_from_concat(kw.value)
+                if url and "/" in url:
+                    verb = "GET" if short in ("urlopen", "Request", "request") else short.upper()
+                    self.current_func["http"].append((verb, url))
         # env vars
         if name in ("os.getenv", "os.environ.get", "getenv", "environ.get") and node.args:
             k = const_str(node.args[0])
@@ -318,12 +352,21 @@ class ModuleScanner(ast.NodeVisitor):
             self.current_func["globals_used"].append(node.id)
 
 
-def scan_project(root, exclude):
+def scan_project(root, exclude, only=None):
+    """only: folders to walk (default: all of root). Module names stay relative to root."""
     modules = {}
     errors = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames
-                             if d not in SKIP_DIRS and d not in exclude and not d.startswith("."))
+    walks = []
+    for top in (only or [root]):
+        for dirpath, dirnames, filenames in os.walk(top):
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in SKIP_DIRS and d not in exclude and not d.startswith("."))
+            walks.append((dirpath, dirnames, filenames))
+    seen = set()
+    for dirpath, dirnames, filenames in walks:
+        if dirpath in seen:
+            continue
+        seen.add(dirpath)
         for fn in sorted(filenames):
             if not fn.endswith(".py"):
                 continue
@@ -403,7 +446,55 @@ def resolve_call(name, mod, func_info, scanner, all_funcs, all_classes, modules)
     return None
 
 
+def localize_imports(modules):
+    """An app started from its own folder (as in Spyder: runfile('app.py', wdir=...)) imports its neighbours
+    by short name: `import helpers` in svc1/app.py means svc1/helpers.py. Rewrite such imports to full names."""
+    names = set(modules)
+
+    def known(t):
+        p = t.split(".")
+        return any(".".join(p[:i]) in names for i in range(len(p), 0, -1))
+
+    for mod, m in modules.items():
+        sc = m["scanner"]
+        pkg = mod.split(".")[:-1] if not sc.is_pkg else mod.split(".")
+        prefixes = [".".join(pkg[:i]) for i in range(len(pkg), 0, -1)]
+        fix = {}
+        for t in set(sc.import_list) | set(sc.imports.values()):
+            if not t or known(t):
+                continue
+            for pre in prefixes:
+                if known(pre + "." + t):
+                    fix[t] = pre + "." + t
+                    break
+        if fix:
+            sc.imports = {k: fix.get(v, v) for k, v in sc.imports.items()}
+            sc.import_list = [fix.get(t, t) for t in sc.import_list]
+
+
+def _url_parts(url):
+    """'http://localhost:5001/price/{…}?q=1' -> (5001, ['price', '*'])."""
+    import re
+    port = None
+    m = re.search(r"://[^/:{}]*:(\d{2,5})", url) or re.search(r"^[^/]*:(\d{2,5})(?=/|$)", url)
+    if m:
+        port = int(m.group(1))
+    path = re.sub(r"^[a-z]+://[^/]*", "", url)
+    path = path.split("?")[0]
+    if not path.startswith("/"):
+        path = "/" + path.split("/", 1)[1] if "/" in path else ""
+    segs = [("*" if "{" in sg or "<" in sg else sg) for sg in path.strip("/").split("/")]
+    return port, segs
+
+
+def _route_matches(route_segs, url_segs):
+    if len(route_segs) != len(url_segs):
+        return False
+    return all(a == "*" or b == "*" or a == b for a, b in zip(route_segs, url_segs))
+
+
 def analyse(modules):
+    localize_imports(modules)
     all_funcs, all_classes, short_index = build_index(modules)
     internal_mods = set(modules)
     edges = defaultdict(set)            # caller -> callees (internal)
@@ -453,10 +544,37 @@ def analyse(modules):
                     last = nm.split(".")[-1]
                     if f"{mod}.{last}" in all_funcs:
                         targets.append(f"{mod}.{last}")
-            entries.append((f"{mod}:__main__", "if __name__ == '__main__'"))
+            entries.append((f"{mod}:__main__", "if __name__ == '__main__'"
+                             + (f" (web app, port {', '.join(map(str, sc.ports))})" if sc.ports else "")))
+            if sc.flask_apps:                # a web app's __main__ runs app.run(): it leads to its routes
+                targets += [q for q, f in sc.functions.items() if f["route"]]
             edges[f"{mod}:__main__"].update(targets)
         for app in sc.flask_apps:
             entries.append((f"{mod}.{app}", "web app object"))
+
+    # calls from one web app to another over HTTP -> arrows to the route that answers them
+    dir_ports = defaultdict(list)
+    for mod, m in modules.items():
+        dir_ports[os.path.dirname(m["path"])] += m["scanner"].ports
+    routes = []
+    for q, f in all_funcs.items():
+        if f.get("route_path"):
+            mod = next(mm for mm in modules if q.startswith(mm + "."))
+            d = os.path.dirname(modules[mod]["path"])
+            ports = modules[mod]["scanner"].ports or dir_ports.get(d, [])
+            routes.append((q, ports, _url_parts(f["route_path"])[1]))
+    http_edges = defaultdict(list)
+    for q, f in all_funcs.items():
+        for verb, url in f.get("http", []):
+            port, segs = _url_parts(url)
+            hits = [r for r, ports, rsegs in routes
+                    if _route_matches(rsegs, segs) and (port is None or not ports or port in ports) and r != q]
+            for r in hits[:3]:
+                edges[q].add(r)
+                http_edges[q].append((verb, url, r))
+            if not hits:
+                http_edges[q].append((verb, url, None))
+        f["http_links"] = http_edges.get(q, [])
 
     called = set().union(*edges.values()) if edges else set()
     entry_names = {e[0] for e in entries}
@@ -486,14 +604,51 @@ def find_cycles(graph):
 
 
 # ----------------------------------------------------------------------------- trace
-def load_trace(path, all_funcs, short_index):
+def trace_files(paths):
+    """Each --trace value: a file, or a folder searched for mydbg index.csv files (e.g. mydbg_traces/)."""
+    out = []
+    for p in paths:
+        if os.path.isdir(p):
+            for dp, dn, fn in os.walk(p):
+                dn[:] = [d for d in dn if d != "objects"]
+                out += [os.path.join(dp, f) for f in fn if f == "index.csv"]
+        else:
+            out.append(p)
+    return sorted(out)
+
+
+def load_traces(paths, all_funcs, short_index, modules):
+    counts, unmatched = Counter(), Counter()
+    files = trace_files(paths)
+    if not files:
+        sys.exit(f"[mymap] no trace found in {', '.join(paths)}")
+    for path in files:
+        c, u = load_trace(path, all_funcs, short_index, modules)
+        counts.update(c)
+        unmatched.update(u)
+    print(f"[mymap] trace: {sum(counts.values())} calls from {len(files)} file(s)", file=sys.stderr)
+    return counts, unmatched
+
+
+def load_trace(path, all_funcs, short_index, modules=None):
     with open(path, encoding="utf-8", errors="replace") as f:
         raw = f.read()
     names = []
     first = raw.split("\n", 1)[0]
     if path.lower().endswith(".csv") and "function" in first:     # mydbg's trace_calls/index.csv
         import csv, io
-        names = [r["function"] for r in csv.DictReader(io.StringIO(raw)) if r.get("function")]
+        by_file = {}
+        for mod, m in (modules or {}).items():
+            by_file.setdefault(m["path"].replace(os.sep, "/"), mod)
+        for r in csv.DictReader(io.StringIO(raw)):
+            fn = r.get("function")
+            if not fn:
+                continue
+            rel = (r.get("file") or "").replace("\\", "/")
+            # the file is relative to the recording's --root: find the module whose path ends with it
+            mod = by_file.get(rel) or next((md for pth, md in by_file.items()
+                                            if rel and (pth.endswith("/" + rel) or rel.endswith("/" + pth))), None)
+            names.append(f"{mod}.{fn}" if mod and f"{mod}.{fn}" in all_funcs else fn)
         raw = None
     try:
         if raw is None:
@@ -659,6 +814,8 @@ def write_outputs(root, outdir, modules, res, errors, trace, depth):
             cb = sorted(callers.get(q, ()))
             if cb:
                 extra.append("called by: " + ", ".join(x.split(".")[-1] for x in cb))
+            for verb, url, tgt in f.get("http_links", []):
+                extra.append(f"HTTP {verb} {url} -> " + (tgt if tgt else "(no matching route found)"))
             g = sorted(set(f["globals_used"]))
             if g:
                 extra.append("uses constants: " + ", ".join(g))
@@ -770,6 +927,7 @@ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.fn:hover{background:v
 .box text.sub{fill:var(--mute);font-size:10.5px}
 .edge{fill:none;stroke:var(--mute);stroke-opacity:.55;stroke-width:1.2}
 .edge.hot{stroke:var(--acc);stroke-opacity:1;stroke-width:1.8}
+.edge.http{stroke-dasharray:6 4;stroke:var(--entry);stroke-opacity:.9}
 .colhead{fill:var(--mute);font:600 11px system-ui,sans-serif;letter-spacing:.04em;text-transform:uppercase}
 .tree{padding:12px 18px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
 .tree details{margin-left:18px}.tree summary{cursor:pointer;list-style:none}
@@ -832,7 +990,7 @@ function renderList(filter) {
   for (const q in F) if (!fl || q.toLowerCase().includes(fl)) (byMod[F[q].module] = byMod[F[q].module] || []).push(q);
   const entries = D.entries.filter(e => !F[e[0]] && (!fl || e[0].toLowerCase().includes(fl)));
   if (entries.length) { h += `<div class="mod">entry points</div>`;
-    for (const [q] of entries) h += `<div class="fn ${q===current?"on":""}" data-q="${esc(q)}"><span class="m">▶</span>${esc(q)}</div>`; }
+    for (const [q, why] of entries) h += `<div class="fn ${q===current?"on":""}" data-q="${esc(q)}" title="${esc(q)}"><span class="m">▶</span>${esc(why.startsWith("app ") ? why : q)}</div>`; }
   for (const m of Object.keys(byMod).sort()) {
     if (!fl && hideTests && isTest(byMod[m][0])) continue;
     h += `<div class="mod" data-m="${esc(m)}">${esc(m)}</div>`;
@@ -855,7 +1013,8 @@ function showDetail(q) {
   const f = F[q];
   if (!f) { // __main__ pseudo-entry
     const calls = (D.entry_calls[q] || []);
-    $("#detail").innerHTML = `<h2>${esc(q)}</h2><div class="loc">module-level <code>if __name__ == "__main__"</code> block</div>
+    const why = (D.entries.find(e => e[0] === q) || [q, ""])[1];
+    $("#detail").innerHTML = `<h2>${esc(why.startsWith("app ") ? why : q)}</h2><div class="loc">${esc(q)}: module-level <code>if __name__ == "__main__"</code> block</div>
       <h4>Calls</h4>${calls.map(link).join("") || '<span class="plain">—</span>'}`;
     return; }
   const pills = (ENTRY.has(q) ? `<span class="pill entry">entry point</span>` : "") +
@@ -870,6 +1029,8 @@ function showDetail(q) {
     ${f.route ? list("Entry", [f.route]) : ""}
     <h4>Calls (${f.calls.length})</h4>${f.calls.map(link).join("") || '<span class="plain">— (only library code)</span>'}
     <h4>Called by (${callers.length})</h4>${callers.map(link).join("") || '<span class="plain">— (no static caller found)</span>'}
+    ${f.http.length ? "<h4>Calls to other apps (HTTP)</h4>" + f.http.map(([v, u, t]) =>
+      `<div class="plain">${esc(v)} ${esc(u)}</div>` + (t ? link(t) : '<div class="plain" style="color:var(--mute)">no matching route found</div>')).join("") : ""}
     ${list("Reads", f.reads)}${list("Writes", f.writes)}${list("Environment variables", f.env)}
     ${list("Constants used", [...new Set(f.globals_used)])}`;
 }
@@ -933,7 +1094,7 @@ function drawFlow() {
   v.innerHTML = `<div class="ctl">callers shown <select id="din">${[0,1,2,3].map(n=>`<option ${n===depthIn?"selected":""}>${n}</option>`).join("")}</select>
     levels · calls shown <select id="dout">${[1,2,3,4].map(n=>`<option ${n===depthOut?"selected":""}>${n}</option>`).join("")}</select> levels
     · <label><input type="checkbox" id="ht" ${hideTests?"checked":""}> hide tests</label></div>
-    <div class="legend"><span class="l-sel">selected</span><span class="l-entry">entry point</span>${HAS_TRACE?'<span class="l-ran">ran in trace</span><span>grey text = not run</span>':""}</div>`;
+    <div class="legend"><span class="l-sel">selected</span><span class="l-entry">entry point</span><span>dashed orange = HTTP call to another app</span>${HAS_TRACE?'<span class="l-ran">ran in trace</span><span>grey text = not run</span>':""}</div>`;
   $("#din").onchange = e => { depthIn = +e.target.value; drawFlow(); };
   $("#dout").onchange = e => { depthOut = +e.target.value; drawFlow(); };
   $("#ht").onchange = e => { hideTests = e.target.checked; renderList($("#search").value); drawFlow(); };
@@ -942,8 +1103,9 @@ function drawFlow() {
     t.textContent = i < centerIdx ? `called by (${centerIdx - i})` : i === centerIdx ? "selected" : `calls (${i - centerIdx})`; });
   const edges = svgEl("g", {}, svg);
   const outs = q => F[q] ? F[q].calls : (D.entry_calls[q] || []);
+  const isHttp = (a, b) => F[a] && F[a].http.some(h => h[2] === b);
   for (const a in pos) for (const b of outs(a)) if (pos[b] && pos[b].x > pos[a].x) {
-    const p = svgEl("path", {class: "edge" + (a === current || b === current ? " hot" : ""),
+    const p = svgEl("path", {class: "edge" + (a === current || b === current ? " hot" : "") + (isHttp(a, b) ? " http" : ""),
       d: curve(pos[a].x + W, pos[a].y + H / 2, pos[b].x, pos[b].y + H / 2)}, edges); }
   for (const q in pos) box(svg, pos[q].x, pos[q].y, W, H, q, short(q), modOf(q), q === current);
   svg.addEventListener("click", e => { const g = e.target.closest(".box"); if (g) select(g.dataset.q, true); });
@@ -1038,6 +1200,7 @@ def write_html(outdir, root, modules, res, trace):
             "reads": sorted(set(f["reads"])), "writes": sorted(set(f["writes"])),
             "env": sorted(set(f["env"])), "globals_used": sorted(set(f["globals_used"])),
             "calls": sorted(edges.get(q, ())), "ran": counts.get(q, 0),
+            "http": [list(x) for x in f.get("http_links", [])],
         }
     data = {
         "functions": funcs,
@@ -1059,21 +1222,65 @@ def html_escape(s):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Static structure map of a Python project.")
-    p.add_argument("project", help="project folder")
-    p.add_argument("-o", "--out", help="output folder (default PROJECT/_mymap)")
-    p.add_argument("--trace", help="mydbg trace file to mark which functions ran")
+    p = argparse.ArgumentParser(
+        description="Static structure map of a Python project.",
+        epilog="Examples:  mymap.py my_project   |   mymap.py svc_a/app.py svc_b/pricing/server.py   |   "
+               "mymap.py --apps-file my_apps.txt")
+    p.add_argument("paths", nargs="*", help="project folder, or the app files you run (one or more)")
+    p.add_argument("--apps-file", help="text file with one app file (or folder) per line")
+    p.add_argument("--root", help="top folder of the project (default: the folder that holds all the paths)")
+    p.add_argument("--only-app-folders", action="store_true",
+                   help="with app files: map only their folders, not everything under --root")
+    p.add_argument("-o", "--out", help="output folder (default ROOT/_mymap)")
+    p.add_argument("--trace", nargs="+", help="mark functions that ran: mydbg index.csv file(s), or a folder "
+                                             "such as mydbg_traces/ (all apps), or a text/JSON list of names")
     p.add_argument("--depth", type=int, default=5, help="call-tree depth (default 5)")
     p.add_argument("--exclude", nargs="*", default=[], help="folder names to skip")
     a = p.parse_args(argv)
 
-    root = os.path.abspath(a.project)
+    paths = list(a.paths)
+    if a.apps_file:
+        base = os.path.dirname(os.path.abspath(a.apps_file))
+        with open(a.apps_file, encoding="utf-8") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    paths.append(line if os.path.isabs(line) else os.path.join(base, line))
+    if not paths:
+        p.error("give a project folder, one or more app files, or --apps-file")
+    paths = [os.path.abspath(x) for x in paths]
+    for x in paths:
+        if not os.path.exists(x):
+            p.error(f"not found: {x}")
+    app_files = [x for x in paths if os.path.isfile(x)]
+    folders = [x if os.path.isdir(x) else os.path.dirname(x) for x in paths]
+    root = os.path.abspath(a.root) if a.root else os.path.commonpath(folders)
     outdir = a.out or os.path.join(root, "_mymap")
-    modules, errors = scan_project(root, set(a.exclude))
+    only = sorted(set(folders)) if (a.only_app_folders and app_files) else None
+    modules, errors = scan_project(root, set(a.exclude), only)
     if not modules:
         sys.exit(f"No .py files found under {root}")
     res = analyse(modules)
-    trace = load_trace(a.trace, res[0], res[7]) if a.trace else None
+    if app_files:                                   # the apps you named come first, with their names
+        by_path = {os.path.join(root, m["path"]): mod for mod, m in modules.items()}
+        entries = res[4]
+        named = []
+        for f in app_files:
+            mod = by_path.get(f)
+            if not mod:
+                print(f"[mymap] note: {f} was not mapped (excluded folder?)", file=sys.stderr)
+                continue
+            sc = modules[mod]["scanner"]
+            folder = os.path.basename(os.path.dirname(f)) or mod
+            label = f"app {folder}/{os.path.basename(f)}" + (f" (port {', '.join(map(str, sc.ports))})"
+                                                              if sc.ports else "")
+            key = f"{mod}:__main__"
+            if not any(e[0] == key for e in entries):
+                res[2][key].update(q for q in res[0] if q.startswith(mod + ".") and res[0][q]["route"])
+            named.append((key, label))
+        keys = {k for k, _ in named}
+        entries[:] = named + [e for e in entries if e[0] not in keys]
+    trace = load_traces(a.trace, res[0], res[7], modules) if a.trace else None
     write_outputs(root, outdir, modules, res, errors, trace, a.depth)
     write_html(outdir, root, modules, res, trace)
     print(f"Mapped {len(modules)} modules, {len(res[0])} functions -> {outdir}")

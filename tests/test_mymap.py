@@ -115,3 +115,72 @@ def test_map_of_this_repo_runs(tmp_path):
     md = (tmp_path / "out" / "STRUCTURE.md").read_text()
     tree = md.split("**mydbg:__main__**", 1)[1].split("**", 1)[0]
     assert "mydbg._main" in tree
+
+
+APPS = {
+    "services/storefront/helpers.py": "def fmt(x):\n    return f'${x:.2f}'\n",
+    "services/storefront/start_storefront.py": '''import requests
+from flask import Flask
+from helpers import fmt
+PRICING = "http://localhost:5001"
+app = Flask(__name__)
+@app.route("/item/<sku>")
+def item(sku):
+    return fmt(requests.get("http://localhost:5001/price/" + sku).json()["price"])
+@app.route("/checkout", methods=["POST"])
+def checkout():
+    return fmt(requests.post(f"{PRICING}/quote", json={}).json()["total"])
+if __name__ == "__main__":
+    app.run(port=5000)
+''',
+    "services/pricing/engine/rules.py": "def discount(p, season):\n    return p * 0.8\n",
+    "services/pricing/engine/pricing_server.py": '''from flask import Flask, jsonify
+import rules
+app = Flask(__name__)
+@app.route("/price/<sku>")
+def price(sku):
+    return jsonify(price=rules.discount(10.0, "holiday"))
+@app.route("/quote", methods=["POST"])
+def quote():
+    return jsonify(total=rules.discount(30.0, "normal"))
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5001)
+''',
+}
+
+
+def test_several_apps_spyder_imports_and_http_between_apps(tmp_path):
+    for rel, src in APPS.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(src)
+    apps = tmp_path / "apps.txt"
+    apps.write_text("services/storefront/start_storefront.py\n"
+                    "services/pricing/engine/pricing_server.py   # pricing\n")
+    _run("--apps-file", apps, "-o", tmp_path / "out")
+    js = json.loads((tmp_path / "out" / "structure.json").read_text())
+    f = js["functions"]
+    # each app imports its neighbours by short name, as when run from its own folder (Spyder)
+    assert "storefront.helpers.fmt" in f["storefront.start_storefront.item"]["calls"]
+    assert f["pricing.engine.pricing_server.price"]["calls"] == ["pricing.engine.rules.discount"]
+    # HTTP calls from one app reach the route of the other: literal URL and f"{BASE}/path"
+    assert "pricing.engine.pricing_server.price" in f["storefront.start_storefront.item"]["calls"]
+    assert "pricing.engine.pricing_server.quote" in f["storefront.start_storefront.checkout"]["calls"]
+    # the apps you named are listed first, with their ports, and lead to their routes
+    assert js["entries"][0] == ["storefront.start_storefront:__main__",
+                                "app storefront/start_storefront.py (port 5000)"]
+    md = (tmp_path / "out" / "STRUCTURE.md").read_text()
+    tree = md.split("**storefront.start_storefront:__main__**", 1)[1].split("**", 1)[0]
+    assert "pricing.engine.rules.discount" in tree
+    # mydbg_app's report folder: every app's index.csv; each call is placed by its file, not its name alone
+    for app, rows in {"storefront": "1,item,storefront/start_storefront.py\n2,fmt,storefront/helpers.py\n",
+                      "pricing-engine": "1,price,pricing/engine/pricing_server.py\n"
+                                        "2,discount,pricing/engine/rules.py\n3,discount,pricing/engine/rules.py\n"}.items():
+        d = tmp_path / "mydbg_traces" / f"{app}_calls"
+        d.mkdir(parents=True)
+        (d / "index.csv").write_text("id,function,file\n" + rows)
+    _run("--apps-file", apps, "-o", tmp_path / "out2", "--trace", tmp_path / "mydbg_traces")
+    f = json.loads((tmp_path / "out2" / "structure.json").read_text())["functions"]
+    assert f["pricing.engine.rules.discount"]["ran"] == 2
+    assert f["storefront.start_storefront.item"]["ran"] == 1
+    assert f["storefront.start_storefront.checkout"]["ran"] == 0
