@@ -7,3 +7,4 @@ baseline*.html
 *_calls/
 .pytest_cache/
 .DS_Store
+_mymap/

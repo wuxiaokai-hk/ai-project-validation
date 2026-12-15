@@ -17,6 +17,15 @@ tell you what it *did* on your data.
 It works on any Python project, not only AI-written ones: a model someone handed over, a vendor script, your
 own code from last year.
 
+**New: `mymap`** draws the map before you record: every module and function, who calls whom, entry points,
+files read and written, in an interactive HTML page that needs no internet. Add a mydbg recording and the
+functions that ran light up. Standard library only. See **[README_mymap.md](README_mymap.md)**.
+
+```bash
+python mymap.py path/to/project                                 # -> _mymap/structure.html
+python mymap.py path/to/project --trace trace_calls/index.csv   # mark what ran
+```
+
 ## Quick start
 
 ```bash
